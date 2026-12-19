@@ -198,8 +198,6 @@ pub struct App {
     /// the palette should come from the terminal, asked once it's set up
     want_term_colors: bool,
     /// "v2.1.0" when a newer release is known
-    update_note: Option<String>,
-    update_rx: Option<Receiver<Option<String>>>,
     pub sync: Option<crate::sync::Sync>,
     publish_rx: Option<Receiver<Result<(), String>>>,
     publish_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -289,8 +287,6 @@ impl App {
         let mut app = App {
             pal,
             want_term_colors,
-            update_note: None,
-            update_rx: None,
             sync: None,
             publish_rx: None,
             publish_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -638,12 +634,6 @@ impl App {
                 }
             }
         }
-        if let Some(rx) = &self.update_rx {
-            if let Ok(note) = rx.try_recv() {
-                self.update_note = note;
-                self.update_rx = None;
-            }
-        }
         let tid = self.track.as_ref().map(Track::id);
         if tid != self.track_id {
             self.track_id = tid;
@@ -846,10 +836,6 @@ impl App {
         cv.put(row, start, &chars, Paint::Each(colors), false);
         cv.put_str(row, start - left.len() as i64 - 2, &left, Paint::One(shade.of(pal.subtext, 0.7)), false);
         cv.put_str(row, start + bar_w + 2, &right, Paint::One(shade.of(pal.subtext, 0.7)), false);
-        if let Some(v) = &self.update_note {
-            let note = format!("{v} available · lyrics --update");
-            cv.put_str(rows as i64 - 1, 2, &note, Paint::One(shade.of(pal.faint, 1.0)), false);
-        }
         if let Some(lyr) = &self.lyrics {
             if !lyr.source.is_empty() {
                 let mut tag = format!("{} · {}", if lyr.synced { "synced" } else { "unsynced" }, lyr.source);
@@ -1324,15 +1310,6 @@ impl App {
         };
         if self.want_term_colors {
             self.pal = Palette::from_terminal(crate::term::query_colors());
-        }
-        if self.settings.update_check {
-            self.update_note = crate::update::known_newer();
-            let (tx, rx) = channel();
-            self.update_rx = Some(rx);
-            let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-                let _ = std::panic::catch_unwind(crate::update::check_now_if_due);
-                let _ = tx.send(crate::update::known_newer());
-            });
         }
         if let Source::Live(w) = &mut self.source {
             w.wait_first(Duration::from_secs(1));

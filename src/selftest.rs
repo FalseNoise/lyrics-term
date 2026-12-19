@@ -468,7 +468,7 @@ pub fn run() -> usize {
     let st = crate::settings::Settings::load_from(sp.clone());
     t.check(
         "settings: good fields kept, wrong types fall back",
-        st.big.is_none() && !st.visualizer && st.header && st.update_check && st.colors == crate::settings::Colors::Wal,
+        st.big.is_none() && !st.visualizer && st.header && st.colors == crate::settings::Colors::Wal,
     );
     std::fs::write(&sp, "[".repeat(100000)).unwrap();
     t.check("broken settings file = defaults", crate::settings::Settings::load_from(sp.clone()).visualizer);

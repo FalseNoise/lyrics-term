@@ -38,9 +38,7 @@ Usage: lyrics [-p PLAYER]   (PLAYER as listed by `playerctl -l`, prefix ok)
        lyrics --update     (install the newest release; signature-checked)
        lyrics --version
 
-Settings: ~/.config/lyrics-term/settings.json (p, c and h are remembered).
-Set LYRICS_NO_UPDATE_CHECK=1 or \"update_check\": false to stop the daily
-look for a new version.";
+Settings: ~/.config/lyrics-term/settings.json (p, c and h are remembered).";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

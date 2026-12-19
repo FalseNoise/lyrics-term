@@ -48,8 +48,6 @@ pub struct Settings {
     pub big: Option<bool>,
     pub visualizer: bool,
     pub header: bool,
-    /// look for a new release once a day (only asks GitHub for the version)
-    pub update_check: bool,
     /// ask lyrics.ovh (plain lyrics) when lrclib has nothing
     pub extra_sources: bool,
     /// ask Genius (plain lyrics) when lrclib has nothing
@@ -71,7 +69,6 @@ impl Default for Settings {
             big: None,
             visualizer: true,
             header: true,
-            update_check: true,
             extra_sources: true,
             genius: true,
             colors: Colors::Auto,
@@ -98,9 +95,6 @@ impl Settings {
         if let Some(v) = flag("header") {
             s.header = v;
         }
-        if let Some(v) = flag("update_check") {
-            s.update_check = v;
-        }
         if let Some(v) = flag("extra_sources") {
             s.extra_sources = v;
         }
@@ -120,7 +114,6 @@ impl Settings {
                 "big": self.big,
                 "visualizer": self.visualizer,
                 "header": self.header,
-                "update_check": self.update_check,
                 "extra_sources": self.extra_sources,
                 "genius": self.genius,
                 "colors": self.colors.name(),

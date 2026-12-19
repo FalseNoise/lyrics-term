@@ -9,11 +9,11 @@
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::sources::{cache_dir, http_get, http_json, now_secs, read_json, write_json_atomic, HttpError};
+use crate::sources::{http_get, http_json, HttpError};
 
 const API_LATEST: &str = "https://api.github.com/repos/FalseNoise/lyrics-term/releases/latest";
 const DOWNLOAD_PREFIX: &str = "https://github.com/FalseNoise/lyrics-term/releases/download/";
@@ -22,7 +22,6 @@ pub const RELEASE_KEY: [u8; 32] = [
     0x80, 0x21, 0x3b, 0xc4, 0x8b, 0x0d, 0x80, 0xbf, 0x87, 0xd5, 0xa9, 0x31, 0x5b, 0xbc, 0x33, 0x13, 0x3c, 0xc2, 0xf7,
     0x32, 0xab, 0xbc, 0x3b, 0x8c, 0x01, 0x85, 0xfe, 0x15, 0x32, 0xcd, 0x84, 0x91,
 ];
-const CHECK_EVERY_SECS: f64 = 24.0 * 3600.0;
 const MAX_BINARY: usize = 40 * 1024 * 1024;
 
 /// "v2.1.0" / "2.1.0" -> (2, 1, 0). Anything else (pre-releases, junk) is None.
@@ -46,40 +45,6 @@ pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 
 pub fn current() -> (u32, u32, u32) {
     parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
-}
-
-fn update_cache() -> PathBuf {
-    cache_dir().join("update.json")
-}
-
-/// The newer version, if the last check found one (no network).
-pub fn known_newer() -> Option<String> {
-    let v = read_json(&update_cache())?;
-    let tag = v.get("latest")?.as_str()?;
-    let ver = parse_version(tag)?;
-    (ver > current()).then(|| format!("v{}.{}.{}", ver.0, ver.1, ver.2))
-}
-
-/// Asks GitHub for the latest version if the last check is over a day old.
-/// Run on a background thread; only the version number is asked for.
-pub fn check_now_if_due() {
-    if std::env::var_os("LYRICS_NO_UPDATE_CHECK").is_some() {
-        return;
-    }
-    let cached = read_json(&update_cache());
-    let last = cached.as_ref().and_then(|v| v.get("checked_at")).and_then(Value::as_f64).unwrap_or(0.0);
-    let now = now_secs();
-    if (0.0..CHECK_EVERY_SECS).contains(&(now - last)) {
-        return;
-    }
-    // remember the attempt even if it fails, so a dead network isn't retried every launch
-    let mut latest = cached.as_ref().and_then(|v| v.get("latest")).cloned().unwrap_or(Value::Null);
-    if let Ok(Some(v)) = http_json(API_LATEST, 1) {
-        if let Some(tag) = v.get("tag_name").and_then(Value::as_str).filter(|t| parse_version(t).is_some()) {
-            latest = json!(tag);
-        }
-    }
-    write_json_atomic(&update_cache(), &json!({"checked_at": now, "latest": latest}));
 }
 
 /// The signed checksum list's entry for `name`, if the signature is good.

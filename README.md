@@ -33,7 +33,7 @@ lyrics
 lyrics --update
 ```
 
-lyrics also looks for a new version once a day (it only asks GitHub for the version number) and shows a small note when there is one. Turn that off with `"update_check": false` in the settings or `LYRICS_NO_UPDATE_CHECK=1`. Running the install line again works too.
+lyrics never checks for updates on its own; it only updates when you run that. Running the install line again works too.
 
 ## Keys
 
@@ -84,8 +84,7 @@ Waybar example:
   "header": true,
   "colors": "auto",
   "extra_sources": true,
-  "genius": true,
-  "update_check": true
+  "genius": true
 }
 ```
 
