@@ -3,10 +3,12 @@
 Synced lyrics for whatever you're playing, right in your terminal. One small Rust program, nothing else to install.
 
 - Follows the active player on Linux (Spotify, browsers, Audacious, mpv, anything that speaks MPRIS)
-- Lyrics come from a `.lrc` file next to the song, lyrics in the file's tags, or [lrclib.net](https://lrclib.net) (cached)
+- Lyrics come from a `.lrc` file next to the song, lyrics you synced yourself, lyrics in the file's tags, [lrclib.net](https://lrclib.net), or [lyrics.ovh](https://lyrics.ovh) as a last resort (all cached)
 - Word-timed lyrics are sung word by word, with a big bouncy current line
+- **Sync mode**: no timed lyrics for a song? Tap along once and they're timed, and you can share them on lrclib for everyone
+- Colours follow DankMaterialShell or pywal (live, as your wallpaper changes), otherwise your terminal's own colours
 - Optional [cava](https://github.com/karlstav/cava) visualizer strip
-- If you use DankMaterialShell, the colours follow your wallpaper palette
+- `lyrics --line` for status bars
 
 ## Install
 
@@ -16,13 +18,21 @@ Copy this into a terminal:
 curl -fsSL https://raw.githubusercontent.com/FalseNoise/lyrics-term/main/install.sh | bash
 ```
 
-It puts the `lyrics` command in `~/.local/bin`. No password and no packages needed: on x86_64 it downloads a ready-made binary (checksum-checked), on other machines it builds from source if you have [Rust](https://rustup.rs). Run the same line again to update.
+It puts the `lyrics` command in `~/.local/bin`. No password and no packages needed: on x86_64 and ARM64 it downloads a ready-made binary, checks its signature and checksum, and runs its selftest before installing. Elsewhere it builds from source if you have [Rust](https://rustup.rs).
 
 Then play a song and run:
 
 ```sh
 lyrics
 ```
+
+## Updating
+
+```sh
+lyrics --update
+```
+
+lyrics also looks for a new version once a day (it only asks GitHub for the version number) and shows a small note when there is one. Turn that off with `"update_check": false` in the settings or `LYRICS_NO_UPDATE_CHECK=1`. Running the install line again works too.
 
 ## Keys
 
@@ -37,13 +47,53 @@ lyrics
 | `h` | hide / show the header and progress bar |
 | `p` | big bouncy lyrics on / off |
 | `c` | visualizer on / off |
+| `s` | sync mode (see below) |
+
+`h`, `p` and `c` are remembered for next time.
 
 Pick a player when several are open: `lyrics -p spotify` (the player's MPRIS name, as in `playerctl -l`; a prefix is enough).
 
+## Sync mode
+
+When a song only has plain lyrics (or the timing is off), press `s`, play the song from the start and tap `space` as each line begins. `⌫` takes back the last tap and jumps back a bit, `←` `→` seek, `esc` cancels.
+
+After the last line your timing is saved (in `~/.local/share/lyrics-term/lrc/`) and used from then on. You can then press `u` twice to publish it on lrclib.net so everyone gets it. That's public, so it always asks first.
+
+## Status bars
+
+```sh
+lyrics --line            # prints the current line each time it changes
+lyrics --line --json     # {"text", "tooltip", "class"} per line, Waybar style
+```
+
+Waybar example:
+
+```json
+"custom/lyrics": { "exec": "lyrics --line --json", "return-type": "json", "max-length": 60 }
+```
+
+## Settings
+
+`~/.config/lyrics-term/settings.json` (written when you toggle something; every field is optional):
+
+```json
+{
+  "big": true,
+  "visualizer": true,
+  "header": true,
+  "colors": "auto",
+  "extra_sources": true,
+  "update_check": true
+}
+```
+
+- `colors`: `auto` (DankMaterialShell, then pywal, then your terminal's colours), `dms`, `wal`, `terminal` or `builtin`
+- `big`: leave it out to decide by terminal. It starts on in foot, kitty, ghostty and WezTerm, which draw the octant characters it's made of; elsewhere press `p` to try it
+- `extra_sources`: ask lyrics.ovh when lrclib has nothing
+
 ## Notes
 
-- The big line is drawn with Unicode 16 "octant" block characters. [foot](https://codeberg.org/dnkl/foot) draws them perfectly. If your terminal shows boxes or gaps instead, press `p` to switch to normal text.
-- Optional: [cava](https://github.com/karlstav/cava) for the visualizer. Everything else is built in, including the big line's font (Inter Bold, SIL Open Font License, see `assets/Inter-LICENSE.txt`).
+- Optional: cava for the visualizer. Everything else is built in, including the big line's font (Inter Bold, SIL Open Font License, see `assets/Inter-LICENSE.txt`).
 - Build it yourself: `cargo build --release --locked`, or `bash install.sh` from a clone.
 - Version 2 is a Rust rewrite of the original Python script: same keys, same cache (`~/.cache/lyrics-term`), about a tenth of the memory and CPU.
 
@@ -53,9 +103,11 @@ Lyrics on lrclib are user-submitted and any app can set its own track title, so 
 
 - Terminal control codes are removed from lyrics and track info, so they can't change your terminal's title, write to your clipboard or mess up the screen
 - Downloads, lyric files and lines are size-capped, and only `https` is followed
-- A broken cache, palette or player can't crash it, and cache files are written atomically
+- A broken cache, settings file, palette or player can't crash it, and files are written atomically
+- A frozen player can't freeze the screen, and a lost D-Bus connection reconnects by itself
+- Releases are built by GitHub Actions and then signed offline with a key that never touches GitHub. `lyrics --update` and the installer refuse anything that isn't signed with it, so even a hijacked repo couldn't push a bad update
 
-Check it on your machine with `lyrics --selftest`: 48 offline checks, about a second, no player or internet needed.
+Check it on your machine with `lyrics --selftest`: 85 offline checks in a few seconds, no player or internet needed.
 
 ## Uninstall
 

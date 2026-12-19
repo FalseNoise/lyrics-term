@@ -97,13 +97,28 @@ impl Server {
                 if r.read_line(&mut first).is_err() {
                     continue;
                 }
+                let mut clen = 0usize;
+                let mut token = String::new();
                 loop {
                     let mut l = String::new();
                     if r.read_line(&mut l).map(|n| n == 0).unwrap_or(true) || l == "\r\n" {
                         break;
                     }
+                    let low = l.to_ascii_lowercase();
+                    if let Some(v) = low.strip_prefix("content-length:") {
+                        clen = v.trim().parse().unwrap_or(0).min(1 << 20);
+                    }
+                    if low.starts_with("x-publish-token:") {
+                        token = l[16..].trim().to_string();
+                    }
                 }
-                let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut body = vec![0u8; clen];
+                let _ = r.read_exact(&mut body);
+                let mut path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                if first.starts_with("POST") {
+                    // publish: the route checks the proof-of-work token and the body
+                    path = format!("POST {path} {token} {}", String::from_utf8_lossy(&body));
+                }
                 let (code, hdrs, body) = route(&path, port);
                 let mut head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
                 for (k, v) in hdrs {
@@ -123,6 +138,20 @@ impl Server {
 }
 
 fn route(path: &str, port: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    if let Some(rest) = path.strip_prefix("POST ") {
+        if rest.starts_with("/api/request-challenge") {
+            return (200, vec![], br#"{"prefix": "testprefix", "target": "0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#.to_vec());
+        }
+        if let Some(r) = rest.strip_prefix("/api/publish ") {
+            let (tok, body) = r.split_once(' ').unwrap_or(("", ""));
+            let nonce = tok.strip_prefix("testprefix:").unwrap_or("x");
+            let d = ring::digest::digest(&ring::digest::SHA256, format!("testprefix{nonce}").as_bytes());
+            let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let ok = d.as_ref()[0] <= 0x0f && v["syncedLyrics"].as_str().is_some_and(|s| s.contains("[00:01.50]one")) && v["duration"] == 200.0;
+            return (if ok { 201 } else { 400 }, vec![], b"{}".to_vec());
+        }
+        return (404, vec![], vec![]);
+    }
     if path.starts_with("/big") {
         let mut b = vec![b'"'];
         b.extend(std::iter::repeat_n(b'x', MAX_HTTP_BYTES + 10));
@@ -139,6 +168,11 @@ fn route(path: &str, port: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
             "plainLyrics": "first line\nsecond line\nthird",
         });
         (200, vec![], body.to_string().into_bytes())
+    } else if path.starts_with("/ovh/Band/OnlyOvh") {
+        let body = serde_json::json!({"lyrics": "Paroles de la chanson OnlyOvh par Band\r\nplain one\u{1b}[2J\r\nplain two"});
+        (200, vec![], body.to_string().into_bytes())
+    } else if path.starts_with("/ovh/") {
+        (404, vec![], b"{\"error\": \"No lyrics found\"}".to_vec())
     } else if path.starts_with("/api/search?") {
         (200, vec![], b"[]".to_vec())
     } else if path.starts_with("/api/") {
@@ -156,6 +190,7 @@ pub fn run() -> usize {
     // keep everything this test touches out of the real cache
     let tmp = TempDir::new();
     std::env::set_var("XDG_CACHE_HOME", tmp.0.join("cache"));
+    std::env::set_var("XDG_CONFIG_HOME", tmp.0.join("config"));
     std::panic::set_hook(Box::new(|_| {})); // panics are counted as failures, not printed
 
     let mut t = T { count: 0, fails: vec![] };
@@ -305,20 +340,43 @@ pub fn run() -> usize {
     t.check("404 is 'not found'", matches!(http_json(&format!("{base}/api/nope"), 1), Ok(None)));
     let api = format!("{base}/api");
     let cache = d.join("lrc-cache");
-    let (l, msg) = find_lyrics_at(&track("Known"), false, &cache, &api);
+    let look = |cache: &Path, api: &str, ovh: Option<String>| crate::sources::Lookup {
+        cache: cache.to_path_buf(),
+        user_lrc: d.join("user-lrc"),
+        lrclib: api.to_string(),
+        ovh,
+    };
+    let (l, msg) = find_lyrics_at(&track("Known"), false, &look(&cache, &api, None));
     t.check("lrclib lyrics found and cleaned", lines_safe(&l) && msg.is_empty() && l.as_ref().unwrap().lines.len() == 3);
     let hits = srv.hits.load(Ordering::SeqCst);
-    let (l2, _) = find_lyrics_at(&track("Known"), false, &cache, &api);
+    let (l2, _) = find_lyrics_at(&track("Known"), false, &look(&cache, &api, None));
     t.check("second lookup comes from the cache", l2.is_some() && srv.hits.load(Ordering::SeqCst) == hits);
-    let (l3, msg3) = find_lyrics_at(&track("Unknown"), false, &cache, &api);
+    let (l3, msg3) = find_lyrics_at(&track("Unknown"), false, &look(&cache, &api, None));
     let hits = srv.hits.load(Ordering::SeqCst);
-    let (_, msg4) = find_lyrics_at(&track("Unknown"), false, &cache, &api);
+    let (_, msg4) = find_lyrics_at(&track("Unknown"), false, &look(&cache, &api, None));
     t.check(
         "'not found' is remembered, not asked again",
         l3.is_none() && msg3 == "no lyrics found" && msg4 == msg3 && srv.hits.load(Ordering::SeqCst) == hits,
     );
-    let (_, msg5) = find_lyrics_at(&track("Known"), false, &d.join("c2"), "http://127.0.0.1:1/api");
+    let (_, msg5) = find_lyrics_at(&track("Known"), false, &look(&d.join("c2"), "http://127.0.0.1:1/api", None));
     t.check("offline gives a message, no crash", msg5.starts_with("couldn't reach lrclib"));
+    let ovh = Some(format!("{base}/ovh"));
+    let (l6, _) = find_lyrics_at(&track("OnlyOvh"), false, &look(&d.join("c3"), &api, ovh.clone()));
+    t.check(
+        "lyrics.ovh used when lrclib has nothing: heading dropped, cleaned, unsynced",
+        l6.as_ref().is_some_and(|l| !l.synced && l.source == "lyrics.ovh" && l.lines[0].text.iter().collect::<String>() == "plain one")
+            && lines_safe(&l6),
+    );
+    let hits = srv.hits.load(Ordering::SeqCst);
+    let (l7, _) = find_lyrics_at(&track("OnlyOvh"), false, &look(&d.join("c3"), &api, ovh.clone()));
+    t.check("lyrics.ovh answer cached with its source", l7.is_some_and(|l| l.source == "lyrics.ovh") && srv.hits.load(Ordering::SeqCst) == hits);
+    let (_, m8) = find_lyrics_at(&track("OnlyOvh"), false, &look(&d.join("c4"), &api, Some("http://127.0.0.1:1/ovh".into())));
+    let (l9, _) = find_lyrics_at(&track("OnlyOvh"), false, &look(&d.join("c4"), &api, ovh.clone()));
+    t.check("lyrics.ovh down isn't remembered as 'not found'", m8 == "no lyrics found" && l9.is_some());
+    std::fs::create_dir_all(d.join("user-lrc")).unwrap();
+    std::fs::write(d.join("user-lrc").join(format!("{}.lrc", track_key(&track("Known")))), "[00:02.00]my own timing").unwrap();
+    let (l10, _) = find_lyrics_at(&track("Known"), false, &look(&cache, &api, None));
+    t.check("lyrics you synced yourself win over lrclib", l10.is_some_and(|l| l.source == "your sync"));
     t.check("track keys are stable", track_key(&track("Known")) == track_key(&track("Known")) && track_key(&track("Known")).len() == 20);
 
     println!("terminal output");
@@ -336,6 +394,114 @@ pub fn run() -> usize {
     let wrote = write_all_fd(fds[1], &mut data).is_ok();
     unsafe { libc::close(fds[1]) };
     t.check("big frames are written in full", wrote && reader.join().ok() == Some(frame.len()));
+
+    println!("settings and colours");
+    let sp = d.join("settings.json");
+    std::fs::write(&sp, r#"{"big": "yes", "visualizer": false, "header": 3, "colors": "wal", "update_check": null, "extra": [1]}"#).unwrap();
+    let st = crate::settings::Settings::load_from(sp.clone());
+    t.check(
+        "settings: good fields kept, wrong types fall back",
+        st.big.is_none() && !st.visualizer && st.header && st.update_check && st.colors == crate::settings::Colors::Wal,
+    );
+    std::fs::write(&sp, "[".repeat(100000)).unwrap();
+    t.check("broken settings file = defaults", crate::settings::Settings::load_from(sp.clone()).visualizer);
+    let mut st = crate::settings::Settings::load_from(sp.clone());
+    st.big = Some(true);
+    st.save();
+    t.check("settings saved and read back", crate::settings::Settings::load_from(sp.clone()).big == Some(true));
+    let wp = d.join("wal.json");
+    std::fs::write(&wp, r##"{"special": {"background": "#101010", "foreground": "#f0f0f0"}, "colors": {"color4": "#3366ff", "color5": 7}}"##).unwrap();
+    let wal = Palette::load_wal(wp.clone());
+    t.check("pywal palette read, broken entries fall back", wal.bg == (16.0, 16.0, 16.0) && wal.primary == (51.0, 102.0, 255.0) && wal.tertiary == fallback.tertiary);
+    std::fs::write(&wp, r##"{"special": {"background": "#808080", "foreground": "#818181"}}"##).unwrap();
+    t.check("unreadable (no contrast) palette swaps to the built-in greys", Palette::load_wal(wp).bg == fallback.bg);
+    let tc = crate::term::parse_color_replies("\x1b]11;rgb:1111/2222/3333\x1b\\\x1b]10;rgb:ff/ee/dd\x07\x1b]4;4;rgb:0/8/f\x1b\\\x1b]4;5;rgb:zz/00/00\x07\x1b[?62;22c");
+    t.check(
+        "terminal colour replies parsed (4/8/16-bit), junk ignored",
+        tc.bg == Some((17.0, 34.0, 51.0)) && tc.fg == Some((255.0, 238.0, 221.0)) && tc.blue == Some((0.0, 136.0, 255.0)) && tc.magenta.is_none(),
+    );
+    let junk = format!("\x1b]11;rgb:{}\x07\x1b]10;rgb:1/2\x07\x1b]4;6;rgb:11111/0/0\x07", "f/".repeat(5000));
+    t.check("oversized or malformed colour replies ignored", crate::term::parse_color_replies(&junk) == Default::default());
+
+    println!("updates");
+    use crate::update::{parse_version, replace_binary, verified_sum};
+    t.check(
+        "versions parsed strictly",
+        parse_version("v2.10.3") == Some((2, 10, 3)) && parse_version("2.0.0") == Some((2, 0, 0))
+            && ["v2.0", "2.0.0-rc1", "v2.0.0.1", "", "v-1.0.0", "v1.0.99999999"].iter().all(|x| parse_version(x).is_none()),
+    );
+    let rng = ring::rand::SystemRandom::new();
+    let kp = ring::signature::Ed25519KeyPair::from_pkcs8(ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+    use ring::signature::KeyPair;
+    let pk = kp.public_key().as_ref().to_vec();
+    let sum_hex = "ab".repeat(32);
+    let sums = format!("{sum_hex}  lyrics-x86_64-linux\n{}  lyrics-aarch64-linux\n", "cd".repeat(32));
+    let sig = kp.sign(sums.as_bytes()).as_ref().to_vec();
+    t.check("good signature: checksum found", verified_sum(sums.as_bytes(), &sig, &pk, "lyrics-x86_64-linux") == Ok([0xab; 32]));
+    let tampered = sums.replace("ab", "ac");
+    t.check("tampered checksum list rejected", verified_sum(tampered.as_bytes(), &sig, &pk, "lyrics-x86_64-linux").is_err());
+    t.check("signature by another key rejected", verified_sum(sums.as_bytes(), &sig, &crate::update::RELEASE_KEY, "lyrics-x86_64-linux").is_err());
+    t.check("malformed signature rejected", verified_sum(sums.as_bytes(), &sig[..63], &pk, "lyrics-x86_64-linux").is_err()
+        && verified_sum(sums.as_bytes(), &[], &pk, "lyrics-x86_64-linux").is_err());
+    t.check("no entry for this machine = error", verified_sum(sums.as_bytes(), &sig, &pk, "lyrics-riscv-linux").is_err());
+    let target = d.join("installed-lyrics");
+    std::fs::write(&target, b"old").unwrap();
+    let bad = replace_binary(&target, b"#!/bin/sh\necho nope\n");
+    let left = std::fs::read_dir(d).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with(".lyrics-update"));
+    t.check("a download that doesn't run is refused, old copy kept, nothing left over", bad.is_err() && std::fs::read(&target).unwrap() == b"old" && !left);
+    let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    t.check("a working binary is swapped in", replace_binary(&target, &me).is_ok() && std::fs::read(&target).unwrap().len() == me.len());
+
+    println!("sync mode");
+    std::env::set_var("XDG_DATA_HOME", d.join("data"));
+    let lyr = Lyrics::parse("one\n\ntwo [x]\nthree", "t", None).unwrap();
+    let mut sy = crate::sync::Sync::new(&lyr, &track("Known")).unwrap();
+    use crate::sync::Stamp;
+    let a = matches!(sy.stamp(1.5), Stamp::Next) && matches!(sy.stamp(1.0), Stamp::TooEarly) && matches!(sy.stamp(f64::NAN), Stamp::TooEarly);
+    let b = matches!(sy.stamp(4.0), Stamp::Next) && sy.undo() == Some(1.0) && matches!(sy.stamp(4.25), Stamp::Next) && matches!(sy.stamp(65.5), Stamp::Done);
+    t.check("taps in order, earlier taps refused, undo goes back, blank lines skipped", a && b && sy.lines.len() == 3);
+    let lrc = sy.to_lrc();
+    t.check("written as LRC", lrc.contains("[00:01.50]one\n[00:04.25]two [x]\n[01:05.50]three\n") && lrc.starts_with("[ti:Known]\n[ar:Band]\n"));
+    t.check("saved where lookups find it, read back synced", sy.save() && {
+        let (l, _) = find_lyrics_at(&track("Known"), false, &crate::sources::Lookup {
+            cache: d.join("c5"), user_lrc: crate::sources::user_lrc_dir(), lrclib: "http://127.0.0.1:1".into(), ovh: None });
+        l.is_some_and(|l| l.synced && l.source == "your sync" && l.lines.len() == 3)
+    });
+    t.check("nothing to time = no sync mode", crate::sync::Sync::new(&Lyrics::instrumental("x"), &track("Known")).is_none()
+        && crate::sync::Sync::new(&lyr, &Track::default()).is_none());
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let n = crate::sync::solve_challenge("p", "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 10, &cancel);
+    t.check("lrclib challenge solved", n.is_some_and(|n| ring::digest::digest(&ring::digest::SHA256, format!("p{n}").as_bytes()).as_ref()[0] == 0));
+    let impossible = "0".repeat(64);
+    let t0 = Instant::now();
+    t.check("impossible challenge gives up on time", crate::sync::solve_challenge("p", &impossible, 1, &cancel).is_none() && t0.elapsed() < Duration::from_secs(3));
+    t.check("broken challenge refused", ["", "zz", &"0".repeat(63), &"f".repeat(66)].iter().all(|x| crate::sync::solve_challenge("p", x, 1, &cancel).is_none()));
+    let pub_ok = crate::sync::publish(&track("Known"), &sy.to_lrc(), &sy.plain(), &api, &cancel);
+    t.check("published with a valid token and the right fields", pub_ok.is_ok());
+    let mut no_len = track("Known");
+    no_len.length = 0.0;
+    t.check("won't publish without a length", crate::sync::publish(&no_len, "x", "x", &api, &cancel).is_err());
+    t.check("won't post to plain http", crate::sources::http_post_json("http://example.com/x", &[], &serde_json::json!({})).is_err());
+
+    println!("status-bar line");
+    let synced_l = Lyrics::parse("[00:01.00]first \u{1b}]0;x\u{7}line\n[00:05.00]second", "t", Some(10.0));
+    t.check("current line, cleaned", crate::line::current_line(synced_l.as_ref(), 2.0) == "first line"
+        && crate::line::current_line(synced_l.as_ref(), 0.5).is_empty() && crate::line::current_line(None, 2.0).is_empty());
+    let j = crate::line::format("a \"quoted\" line", Some(&track("Known")), Some(true), true);
+    let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
+    t.check("--json is valid JSON with text/tooltip/class", v["text"] == "a \"quoted\" line" && v["tooltip"] == "Band - Known" && v["class"] == "synced" && !j.contains('\n'));
+
+    println!("keys");
+    let k = |s: &str| crate::term::parse_keys(s);
+    t.check("arrows, plain and ESC O form", k("\x1b[C\x1bOD") == ["\x1b[C", "\x1b[D"]);
+    t.check("Ctrl/Shift+arrow is an arrow, its bytes aren't letter keys", k("\x1b[1;5C\x1b[1;2A") == ["\x1b[C", "\x1b[A"]);
+    t.check(
+        "F-keys, Home, mouse and focus reports dropped whole",
+        k("\x1b[15~\x1b[H\x1b[<0;12;5M\x1b[I\x1b[200~p\x1b[201~").iter().all(|x| x != "c" && x != "h" && x != "M") && k("\x1b[15~").is_empty(),
+    );
+    t.check("Esc alone still quits, Alt+key ignored", k("\x1b") == ["\x1b"] && k("\x1bq").is_empty());
+    t.check("a cut-off sequence is dropped, not read as keys", k("\x1b[1;5").is_empty());
+    t.check("plain keys and UTF-8 pass through", k("q é") == ["q", " ", "é"]);
 
     println!("drawing (offscreen)");
     render_checks(&mut t, d);
@@ -372,7 +538,7 @@ fn render_checks(t: &mut T, d: &Path) {
                     app.fake_size = Some((cols, rows));
                     app.fake_cell = Some((9.0, 20.0));
                     app.fake_now = Some(1000.0);
-                    app.big_on = app.big_on && big;
+                    app.big_on = big;
                     app.update();
                     app.loading = false;
                     app.set_lyrics(lyr.and_then(|s| Lyrics::parse(s, "t", Some(30.0))));
@@ -389,6 +555,15 @@ fn render_checks(t: &mut T, d: &Path) {
                         }
                         if step == 80 {
                             app.on_key("p");
+                        }
+                        // sync mode: start, tap, undo, tap past the end, cancel
+                        match step {
+                            90 => app.on_key("s"),
+                            92 | 94 | 96 => app.on_key(" "),
+                            98 => app.on_key("\x7f"),
+                            100 => app.on_key("\x1b[1;5C"),
+                            110 => app.on_key("\x1b"),
+                            _ => {}
                         }
                         let t0 = Instant::now();
                         outs.push(app.frame(0.025));
@@ -418,7 +593,7 @@ fn render_checks(t: &mut T, d: &Path) {
             app.fake_size = Some((100, 30));
             app.fake_cell = Some((9.0, 20.0));
             app.fake_now = Some(1000.0);
-            app.big_on = app.big_on && big;
+            app.big_on = big;
             app.update();
             app.loading = false;
             app.set_lyrics(Lyrics::parse(synced, "t", Some(30.0)));

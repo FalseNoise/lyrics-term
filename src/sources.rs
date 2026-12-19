@@ -63,19 +63,34 @@ pub fn read_json(path: &Path) -> Option<Value> {
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Writes next to path and renames over it, so a crash or a second lyrics
-/// window never leaves half a file behind.
-pub fn write_json_atomic(path: &Path, data: &Value) {
-    let Some(dir) = path.parent() else { return };
+/// window never leaves half a file behind. The temp file is created fresh
+/// (never through an existing file or symlink). True on success.
+pub fn write_atomic(path: &Path, data: &[u8]) -> bool {
+    use std::io::Write;
+    let Some(dir) = path.parent() else { return false };
     let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
     let tmp = path.with_extension(format!(
         "{}.{}.tmp",
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let ok = serde_json::to_vec(data).ok().and_then(|b| fs::write(&tmp, b).ok()).is_some()
+    let ok = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(data))
+        .is_ok()
         && fs::rename(&tmp, path).is_ok();
     if !ok {
         let _ = fs::remove_file(&tmp);
+    }
+    ok
+}
+
+pub fn write_json_atomic(path: &Path, data: &Value) {
+    if let Ok(b) = serde_json::to_vec(data) {
+        write_atomic(path, &b);
     }
 }
 
@@ -194,20 +209,24 @@ impl HttpError {
     }
 }
 
-/// GETs JSON with retries (rate limits, server hiccups, network trouble).
-/// 404 is None. Answers are size-capped; redirects are only followed to https.
-pub fn http_json(url: &str, retries: usize) -> Result<Option<Value>, HttpError> {
-    let agent = ureq::AgentBuilder::new()
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .redirects(0)
+        .timeout(Duration::from_secs(20))
+        .redirects(0) // followed by hand: https only, at most 3
         .user_agent(USER_AGENT)
-        .build();
-    for attempt in 0..retries {
+        .build()
+}
+
+/// GETs a body with retries (rate limits, server hiccups, network trouble).
+/// 404 is None. At most `cap` bytes; redirects are only followed to https.
+pub fn http_get(url: &str, retries: usize, cap: usize, accept: &str) -> Result<Option<Vec<u8>>, HttpError> {
+    let agent = agent();
+    for attempt in 0..retries.max(1) {
         let mut target = url.to_string();
         let mut hops = 0;
         let outcome = loop {
-            let res = agent.get(&target).set("Accept", "application/json").call();
+            let res = agent.get(&target).set("Accept", accept).call();
             let resp = match res {
                 Ok(r) => r,
                 Err(ureq::Error::Status(code, r)) => {
@@ -229,14 +248,17 @@ pub fn http_json(url: &str, retries: usize) -> Result<Option<Value>, HttpError> 
                 target = loc;
                 continue;
             }
-            let mut body = Vec::new();
-            if resp.into_reader().take(MAX_HTTP_BYTES as u64 + 1).read_to_end(&mut body).is_err() {
-                break Err(0);
-            }
-            if body.len() > MAX_HTTP_BYTES {
+            if resp.header("content-length").and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|n| n > cap as u64) {
                 return Err(HttpError::TooBig);
             }
-            return serde_json::from_slice(&body).map(Some).map_err(|_| HttpError::BadJson);
+            let mut body = Vec::new();
+            if resp.into_reader().take(cap as u64 + 1).read_to_end(&mut body).is_err() {
+                break Err(0);
+            }
+            if body.len() > cap {
+                return Err(HttpError::TooBig);
+            }
+            return Ok(Some(body));
         };
         match outcome {
             Err(404) => return Ok(None),
@@ -249,6 +271,36 @@ pub fn http_json(url: &str, retries: usize) -> Result<Option<Value>, HttpError> 
         }
     }
     Err(HttpError::Unreachable)
+}
+
+/// GETs JSON (see http_get). 404 is None.
+pub fn http_json(url: &str, retries: usize) -> Result<Option<Value>, HttpError> {
+    match http_get(url, retries, MAX_HTTP_BYTES, "application/json")? {
+        Some(body) => serde_json::from_slice(&body).map(Some).map_err(|_| HttpError::BadJson),
+        None => Ok(None),
+    }
+}
+
+/// POSTs JSON once (no retries: posting twice could publish twice), with
+/// extra headers. Only to https, unless it's a local test server. Returns
+/// the status and a capped body.
+pub fn http_post_json(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<(u16, Vec<u8>), HttpError> {
+    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") {
+        return Err(HttpError::Redirect);
+    }
+    let mut req = agent().post(url).set("Content-Type", "application/json");
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let resp = match req.send_string(&body.to_string()) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(_)) => return Err(HttpError::Unreachable),
+    };
+    let code = resp.status();
+    let mut out = Vec::new();
+    let _ = resp.into_reader().take(64 * 1024).read_to_end(&mut out);
+    Ok((code, out))
 }
 
 /// An lrclib answer with every field checked for its type.
@@ -444,13 +496,73 @@ pub fn track_key(track: &Track) -> String {
 }
 
 pub const LRCLIB: &str = "https://lrclib.net/api";
+pub const LYRICS_OVH: &str = "https://api.lyrics.ovh/v1";
 
-/// (lyrics, status message).
-pub fn find_lyrics(track: &Track, refetch: bool) -> (Option<Lyrics>, String) {
-    find_lyrics_at(track, refetch, &cache_dir(), LRCLIB)
+/// Where lyrics synced by hand (sync mode) are kept: data, not cache, so
+/// they're never pruned. $XDG_DATA_HOME/lyrics-term/lrc/<track key>.lrc
+pub fn user_lrc_dir() -> PathBuf {
+    match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d).join("lyrics-term").join("lrc"),
+        None => home().join(".local/share/lyrics-term/lrc"),
+    }
 }
 
-pub fn find_lyrics_at(track: &Track, refetch: bool, cache: &Path, base: &str) -> (Option<Lyrics>, String) {
+/// Where to look; tests point these at local servers and temp folders.
+pub struct Lookup {
+    pub cache: PathBuf,
+    pub user_lrc: PathBuf,
+    pub lrclib: String,
+    /// lyrics.ovh, asked when lrclib has nothing (None = off)
+    pub ovh: Option<String>,
+}
+
+impl Lookup {
+    pub fn new(extra_sources: bool) -> Lookup {
+        Lookup {
+            cache: cache_dir(),
+            user_lrc: user_lrc_dir(),
+            lrclib: LRCLIB.into(),
+            ovh: extra_sources.then(|| LYRICS_OVH.into()),
+        }
+    }
+}
+
+/// Percent-encodes one URL path segment (everything but unreserved chars).
+fn path_seg(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+/// Plain lyrics from lyrics.ovh, or None. Its answers sometimes start with
+/// a "Paroles de la chanson ... par ..." heading line, which is dropped.
+pub fn from_ovh(track: &Track, base: &str) -> Result<Option<String>, HttpError> {
+    if track.artist.is_empty() || track.title.is_empty() {
+        return Ok(None);
+    }
+    let first_artist = track.artist.split(", ").next().unwrap_or(&track.artist);
+    let url = format!("{base}/{}/{}", path_seg(first_artist), path_seg(&clean_title(&track.title)));
+    let v = http_json(&url, 2)?;
+    let Some(text) = v.as_ref().and_then(|v| v.get("lyrics")).and_then(Value::as_str) else { return Ok(None) };
+    let mut text: String = text.chars().take(MAX_LYRICS_BYTES).collect();
+    if text.starts_with("Paroles de la chanson") {
+        text = text.split_once('\n').map(|x| x.1.to_string()).unwrap_or_default();
+    }
+    let text = text.replace("\r\n", "\n");
+    Ok((!text.trim().is_empty()).then_some(text))
+}
+
+/// (lyrics, status message).
+pub fn find_lyrics(track: &Track, refetch: bool, extra_sources: bool) -> (Option<Lyrics>, String) {
+    find_lyrics_at(track, refetch, &Lookup::new(extra_sources))
+}
+
+pub fn find_lyrics_at(track: &Track, refetch: bool, at: &Lookup) -> (Option<Lyrics>, String) {
     let length = Some(track.length).filter(|l| *l > 0.0);
     if let Some(path) = file_path_of(&track.url) {
         if let Some(raw) = from_sidecar(&path) {
@@ -458,6 +570,16 @@ pub fn find_lyrics_at(track: &Track, refetch: bool, cache: &Path, base: &str) ->
                 return (Some(l), String::new());
             }
         }
+    }
+    if !track.title.is_empty() {
+        // synced by hand in sync mode: beats everything but a real .lrc
+        if let Some(raw) = read_capped(&at.user_lrc.join(format!("{}.lrc", track_key(track)))) {
+            if let Some(l) = Lyrics::parse(&raw, "your sync", length) {
+                return (Some(l), String::new());
+            }
+        }
+    }
+    if let Some(path) = file_path_of(&track.url) {
         if let Some(raw) = from_tags(&path) {
             if let Some(l) = Lyrics::parse(&raw, "file tags", length) {
                 return (Some(l), String::new());
@@ -467,8 +589,9 @@ pub fn find_lyrics_at(track: &Track, refetch: bool, cache: &Path, base: &str) ->
     if track.title.is_empty() {
         return (None, "nothing to search for".into());
     }
-    let file = cache.join(format!("{}.json", track_key(track)));
+    let file = at.cache.join(format!("{}.json", track_key(track)));
     let mut res: Option<LrcResult> = None;
+    let mut source = "lrclib";
     let mut negative = false;
     if !refetch {
         if let Some(cached) = read_json(&file) {
@@ -478,18 +601,40 @@ pub fn find_lyrics_at(track: &Track, refetch: bool, cache: &Path, base: &str) ->
                 negative = now_secs() - at <= NEGATIVE_CACHE_SECS;
             } else {
                 res = LrcResult::from_json(&cached);
+                if cached.get("_source").and_then(Value::as_str) == Some("lyrics.ovh") {
+                    source = "lyrics.ovh";
+                }
             }
         }
     }
     if res.is_none() && !negative {
-        match from_lrclib(track, base) {
+        match from_lrclib(track, &at.lrclib) {
             Ok(Some(r)) => {
                 write_json_atomic(&file, &r.to_json());
                 res = Some(r);
             }
             Ok(None) => {
-                write_json_atomic(&file, &json!({"_none": true, "_at": now_secs()}));
-                negative = true;
+                // lrclib has nothing: try lyrics.ovh (plain lyrics), if allowed
+                let ovh = match &at.ovh {
+                    Some(base) => from_ovh(track, base),
+                    None => Ok(None),
+                };
+                match ovh {
+                    Ok(Some(text)) => {
+                        let r = LrcResult { plain: Some(text), ..Default::default() };
+                        let mut j = r.to_json();
+                        j["_source"] = json!("lyrics.ovh");
+                        write_json_atomic(&file, &j);
+                        res = Some(r);
+                        source = "lyrics.ovh";
+                    }
+                    Ok(None) => {
+                        write_json_atomic(&file, &json!({"_none": true, "_at": now_secs()}));
+                        negative = true;
+                    }
+                    // not cached as "none": lyrics.ovh may just be down
+                    Err(_) => return (None, "no lyrics found".into()),
+                }
             }
             Err(HttpError::TooBig) => return (None, "lrclib's answer was too big, skipped".into()),
             Err(e) => return (None, format!("couldn't reach lrclib ({})", e.name())),
@@ -500,10 +645,10 @@ pub fn find_lyrics_at(track: &Track, refetch: bool, cache: &Path, base: &str) ->
     }
     let Some(r) = res else { return (None, "no lyrics found".into()) };
     if r.instrumental {
-        return (Some(Lyrics::instrumental("lrclib")), String::new());
+        return (Some(Lyrics::instrumental(source)), String::new());
     }
     let raw = r.synced.filter(|s| !s.is_empty()).or(r.plain).unwrap_or_default();
-    match Lyrics::parse(&raw, "lrclib", length) {
+    match Lyrics::parse(&raw, source, length) {
         Some(l) => (Some(l), String::new()),
         None => (None, "no lyrics found".into()),
     }

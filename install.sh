@@ -3,16 +3,21 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/FalseNoise/lyrics-term/main/install.sh | bash
 #
-# Puts the `lyrics` command in ~/.local/bin: a ready-made binary on x86_64,
-# otherwise it's built from source with cargo. No sudo, no packages needed.
-# Run it again to update.
+# Puts the `lyrics` command in ~/.local/bin: a ready-made binary on x86_64
+# and aarch64 (checksum- and signature-checked), otherwise it's built from
+# source with cargo. No sudo, no packages needed. Run it again to update
+# (or use `lyrics --update`).
 #
 #   bash install.sh --uninstall    remove it again (your cache too)
-#   LYRICS_BUILD=1 bash install.sh build from source even on x86_64
+#   LYRICS_BUILD=1 bash install.sh build from source even when a binary exists
 set -euo pipefail
 
 REPO="FalseNoise/lyrics-term"
-BIN_URL="https://github.com/$REPO/releases/latest/download/lyrics-x86_64-linux"
+REL_URL="https://github.com/$REPO/releases/latest/download"
+# release key: SHA256SUMS is signed with it, offline (also built into lyrics)
+RELEASE_PUB="-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAgCE7xIsNgL+H1akxW7wzEzzC9zKrvDuMAYX+FTLNhJE=
+-----END PUBLIC KEY-----"
 SRC_URL="https://github.com/$REPO/archive/refs/heads/main.tar.gz"
 BIN_DIR="${LYRICS_BIN_DIR:-$HOME/.local/bin}"
 TARGET="$BIN_DIR/lyrics"
@@ -45,12 +50,32 @@ if [ -n "$src" ] && [ -f "$src" ]; then             # empty when piped from curl
 fi
 
 download_binary() {
-    [ "$(uname -m)" = "x86_64" ] || return 1
-    say "downloading lyrics"
-    curl -fsSL "$BIN_URL" -o "$work/lyrics" || return 1
-    curl -fsSL "$BIN_URL.sha256" -o "$work/lyrics.sha256" || return 1
-    local want got
-    want="$(cut -d' ' -f1 < "$work/lyrics.sha256")"
+    local arch name want got
+    case "$(uname -m)" in
+        x86_64) arch=x86_64 ;;
+        aarch64|arm64) arch=aarch64 ;;
+        *) return 1 ;;
+    esac
+    name="lyrics-$arch-linux"
+    say "downloading lyrics ($arch)"
+    curl -fsSL "$REL_URL/$name" -o "$work/lyrics" || return 1
+    if curl -fsSL "$REL_URL/SHA256SUMS" -o "$work/SHA256SUMS" 2>/dev/null; then
+        curl -fsSL "$REL_URL/SHA256SUMS.sig" -o "$work/SHA256SUMS.sig" || { warn "release has no signature"; return 1; }
+        printf '%s\n' "$RELEASE_PUB" > "$work/release.pub"
+        if openssl pkeyutl -verify -pubin -inkey "$work/release.pub" -rawin \
+                -in "$work/SHA256SUMS" -sigfile "$work/SHA256SUMS.sig" >/dev/null 2>&1; then
+            say "signature ok"
+        elif command -v openssl >/dev/null 2>&1 && openssl version 2>/dev/null | grep -q '^OpenSSL [3-9]'; then
+            die "the release's signature is NOT valid; not installing (please tell the author)"
+        else
+            warn "no OpenSSL 3 here to check the signature; checking the checksum only"
+        fi
+        want="$(awk -v n="$name" '$2 == n || $2 == "*"n {print $1}' "$work/SHA256SUMS")"
+    else
+        # releases from before signing (2.0.0)
+        curl -fsSL "$REL_URL/$name.sha256" -o "$work/lyrics.sha256" || return 1
+        want="$(cut -d' ' -f1 < "$work/lyrics.sha256")"
+    fi
     got="$(sha256sum "$work/lyrics" | cut -d' ' -f1)"
     if [ -z "$want" ] || [ "$want" != "$got" ]; then
         warn "download didn't match its checksum"

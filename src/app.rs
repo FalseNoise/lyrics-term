@@ -15,8 +15,9 @@ use crate::lrc::{Line, Lyrics};
 use crate::octants::OCTANTS;
 use crate::palette::{mix, Palette, Rgb};
 use crate::player::{PlayerWatch, Track};
+use crate::settings::{Colors, Settings};
 use crate::sources::{cache_dir, find_lyrics, prune_cache, read_json, track_key, write_json_atomic, MAX_CACHE_FILES};
-use crate::term::{Terminal, QUIT, RESIZED};
+use crate::term::{Terminal, QUIT, RESIZED, SUSPEND};
 use crate::text::{clean_text, text_width, truncate, wrap};
 
 pub const FPS: u32 = 40;
@@ -193,10 +194,20 @@ pub enum Source {
 
 pub struct App {
     pub pal: Palette,
+    pub settings: Settings,
+    /// the palette should come from the terminal, asked once it's set up
+    want_term_colors: bool,
+    /// "v2.1.0" when a newer release is known
+    update_note: Option<String>,
+    update_rx: Option<Receiver<Option<String>>>,
+    pub sync: Option<crate::sync::Sync>,
+    publish_rx: Option<Receiver<Result<(), String>>>,
+    publish_cancel: Arc<std::sync::atomic::AtomicBool>,
     pub source: Source,
     pub track: Option<Track>,
     pub playing: bool,
     has_player: bool,
+    no_bus: bool,
     track_id: Option<(String, String, String, String)>,
     pub lyrics: Option<Rc<Lyrics>>,
     lyrics_id: u64,
@@ -240,7 +251,7 @@ pub struct App {
     pub no_fetch: bool,
 }
 
-fn offsets_file() -> std::path::PathBuf {
+pub fn offsets_file() -> std::path::PathBuf {
     cache_dir().join("offsets.json")
 }
 
@@ -262,12 +273,32 @@ impl App {
     pub fn new(source: Source) -> App {
         let (tx, rx) = channel();
         let big = BigText::load();
+        let settings = Settings::load();
+        let dms = crate::palette::palette_file();
+        let wal = crate::palette::wal_file();
+        let (pal, want_term_colors) = match settings.colors {
+            Colors::Dms => (Palette::load(dms), false),
+            Colors::Wal => (Palette::load_wal(wal), false),
+            Colors::Builtin => (Palette::builtin(), false),
+            Colors::Terminal => (Palette::builtin(), true),
+            Colors::Auto if dms.is_file() => (Palette::load(dms), false),
+            Colors::Auto if wal.is_file() => (Palette::load_wal(wal), false),
+            Colors::Auto => (Palette::builtin(), true),
+        };
+        let big_wanted = settings.big.unwrap_or_else(crate::settings::terminal_draws_octants);
         let mut app = App {
-            pal: Palette::load(crate::palette::palette_file()),
+            pal,
+            want_term_colors,
+            update_note: None,
+            update_rx: None,
+            sync: None,
+            publish_rx: None,
+            publish_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             source,
             track: None,
             playing: false,
             has_player: false,
+            no_bus: false,
             track_id: None,
             lyrics: None,
             lyrics_id: 0,
@@ -279,11 +310,11 @@ impl App {
             offsets: load_offsets(&offsets_file()),
             offset: 0.0,
             toast: (String::new(), 0.0),
-            chrome: true,
+            chrome: settings.header,
             cava: Cava::new(),
-            cava_on: true,
+            cava_on: settings.visualizer,
             cava_peak: 0.0,
-            big_on: big.is_some(),
+            big_on: big.is_some() && big_wanted,
             big,
             scroll: None,
             active: -2,
@@ -308,7 +339,11 @@ impl App {
             fake_size: None,
             fake_cell: None,
             no_fetch: false,
+            settings,
         };
+        if app.big.is_some() && app.settings.big.is_none() && !big_wanted {
+            app.toast = ("press p for big lyrics (needs a terminal that draws octants)".into(), app.now() + 2.0);
+        }
         app.track_since = app.now();
         app
     }
@@ -368,6 +403,12 @@ impl App {
         self.show_toast(&format!("sync {sign}{:.1}s{hint}", self.offset));
     }
 
+    fn save_settings(&self) {
+        if !self.no_fetch {
+            self.settings.save(); // offscreen tests never write the real file
+        }
+    }
+
     fn show_toast(&mut self, text: &str) {
         self.toast = (text.to_string(), self.now());
     }
@@ -384,9 +425,10 @@ impl App {
         }
         let cur = self.gen.clone();
         let tx = self.results_tx.clone();
+        let extra = self.settings.extra_sources;
         let _ = std::thread::Builder::new().name("fetch".into()).spawn(move || {
             for attempt in 0..6u64 {
-                let found = std::panic::catch_unwind(|| find_lyrics(&track, refetch));
+                let found = std::panic::catch_unwind(|| find_lyrics(&track, refetch, extra));
                 let (lyr, mut msg) = match found {
                     Ok(r) => r,
                     Err(_) => (None, "error: couldn't read the lyrics".to_string()),
@@ -427,8 +469,96 @@ impl App {
         }
     }
 
-    pub fn on_key(&mut self, k: &str) {
+    /// Keys while syncing. True if the key was used up here.
+    fn on_sync_key(&mut self, k: &str) -> bool {
+        let pos = self.position();
+        let now = self.now();
+        let Some(sy) = self.sync.as_mut() else { return false };
+        if sy.saved {
+            if matches!(k, "u" | "U") && !sy.uploading {
+                if sy.confirm_at.is_some_and(|t| now - t < 6.0) {
+                    sy.uploading = true;
+                    sy.confirm_at = None;
+                    let (track, synced, plain) = (sy.track.clone(), sy.to_lrc(), sy.plain());
+                    let (tx, rx) = channel();
+                    self.publish_rx = Some(rx);
+                    self.publish_cancel.store(false, Ordering::SeqCst);
+                    let cancel = self.publish_cancel.clone();
+                    let _ = std::thread::Builder::new().name("publish".into()).spawn(move || {
+                        let r = std::panic::catch_unwind(|| crate::sync::publish(&track, &synced, &plain, crate::sources::LRCLIB, &cancel))
+                            .unwrap_or_else(|_| Err("publishing failed".into()));
+                        let _ = tx.send(r);
+                    });
+                    self.show_toast("sharing on lrclib.net… (solving its challenge)");
+                } else {
+                    sy.confirm_at = Some(now);
+                    self.show_toast("press u again to publish to lrclib.net: public, for everyone");
+                }
+                return true;
+            }
+            if sy.uploading && k == "\x1b" {
+                self.publish_cancel.store(true, Ordering::SeqCst);
+            }
+            if !sy.uploading {
+                self.sync = None;
+                self.layout_key = None;
+            }
+            return k != "q" && k != "Q";
+        }
         match k {
+            " " | "\n" | "\r" => match sy.stamp(pos) {
+                crate::sync::Stamp::Next => {}
+                crate::sync::Stamp::TooEarly => self.show_toast("that's before the last line: ⌫ to redo it"),
+                crate::sync::Stamp::Done => {
+                    if sy.save() {
+                        let lrc = sy.to_lrc();
+                        let length = Some(sy.track.length).filter(|l| *l > 0.0);
+                        self.set_lyrics(Lyrics::parse(&lrc, "your sync", length));
+                        self.layout_key = None;
+                        self.stage_key = None;
+                        self.stage_now = None;
+                        self.show_toast("saved your sync");
+                    } else {
+                        self.show_toast("couldn't save the sync");
+                        self.sync = None;
+                    }
+                }
+            },
+            "\x7f" | "\x08" => {
+                if let Some(to) = sy.undo() {
+                    if let Source::Live(w) = &self.source {
+                        w.seek(to - pos);
+                    }
+                }
+            }
+            "\x1b" => {
+                self.sync = None;
+                self.show_toast("sync cancelled");
+            }
+            "q" | "Q" | "\x1b[C" | "\x1b[D" => return false,
+            _ => {}
+        }
+        true
+    }
+
+    pub fn on_key(&mut self, k: &str) {
+        if self.sync.is_some() && self.on_sync_key(k) {
+            return;
+        }
+        match k {
+            "s" | "S" => {
+                let made = match (&self.lyrics, &self.track) {
+                    (Some(l), Some(t)) if !l.instrumental => crate::sync::Sync::new(l, t),
+                    _ => None,
+                };
+                match made {
+                    Some(sy) => {
+                        self.sync = Some(sy);
+                        self.show_toast("sync mode: play from the start, tap space as each line begins");
+                    }
+                    None => self.show_toast("sync mode needs lyrics to time"),
+                }
+            }
             "q" | "Q" | "\x1b" => QUIT.store(true, Ordering::SeqCst),
             " " => {
                 if let Source::Live(w) = &self.source {
@@ -452,6 +582,8 @@ impl App {
                     self.show_toast("big lyrics unavailable");
                 } else {
                     self.big_on = !self.big_on;
+                    self.settings.big = Some(self.big_on);
+                    self.save_settings();
                     let m = if self.big_on { "big lyrics on" } else { "big lyrics off" };
                     self.show_toast(m);
                 }
@@ -461,12 +593,16 @@ impl App {
                     self.show_toast("visualizer needs cava");
                 } else {
                     self.cava_on = !self.cava_on;
+                    self.settings.visualizer = self.cava_on;
+                    self.save_settings();
                     let m = if self.cava_on { "visualizer on" } else { "visualizer off" };
                     self.show_toast(m);
                 }
             }
             "h" | "H" => {
                 self.chrome = !self.chrome;
+                self.settings.header = self.chrome;
+                self.save_settings();
                 self.layout_key = None;
             }
             _ => {}
@@ -480,6 +616,7 @@ impl App {
                 self.track = w.track.clone();
                 self.playing = w.playing;
                 self.has_player = w.has_player();
+                self.no_bus = w.no_bus;
             }
             Source::Fixed { track, playing, .. } => {
                 self.track = track.clone();
@@ -489,9 +626,30 @@ impl App {
         }
         self.pal.refresh();
         self.take_results();
+        if let Some(rx) = &self.publish_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.publish_rx = None;
+                if let Some(sy) = self.sync.as_mut() {
+                    sy.uploading = false;
+                }
+                match r {
+                    Ok(()) => self.show_toast("shared on lrclib.net, thank you!"),
+                    Err(e) => self.show_toast(&clean_text(&e, 120)),
+                }
+            }
+        }
+        if let Some(rx) = &self.update_rx {
+            if let Ok(note) = rx.try_recv() {
+                self.update_note = note;
+                self.update_rx = None;
+            }
+        }
         let tid = self.track.as_ref().map(Track::id);
         if tid != self.track_id {
             self.track_id = tid;
+            if self.sync.as_ref().is_some_and(|s| !s.uploading) {
+                self.sync = None; // timings belong to the song that was playing
+            }
             self.track_since = self.now();
             self.active = -2;
             self.emph.clear();
@@ -533,7 +691,7 @@ impl App {
         self.total_h = y;
     }
 
-    fn active_index(lines: &[Line], pos: f64) -> i64 {
+    pub fn active_index(lines: &[Line], pos: f64) -> i64 {
         let (mut lo, mut hi, mut idx) = (0i64, lines.len() as i64 - 1, -1i64);
         while lo <= hi {
             let mid = (lo + hi) / 2;
@@ -580,8 +738,12 @@ impl App {
         if area_h < 3 || cols < 20 {
             cv.centered(fdiv(rows_i, 2), "♪", Paint::One(shade.of(pal.primary, 1.0)), false);
         } else if self.track.is_none() {
-            let sub = if !self.has_player { "start something in any player" } else { "" };
-            self.draw_message(&mut cv, shade, center, now, "♪", "nothing playing", sub, false);
+            if self.no_bus {
+                self.draw_message(&mut cv, shade, center, now, "♪", "can't reach the session bus", "players can't be seen without D-Bus; retrying", false);
+            } else {
+                let sub = if !self.has_player { "start something in any player" } else { "" };
+                self.draw_message(&mut cv, shade, center, now, "♪", "nothing playing", sub, false);
+            }
         } else if self.loading {
             self.draw_message(&mut cv, shade, center, now, "", "looking for lyrics", "", true);
         } else if self.lyrics.as_ref().is_some_and(|l| l.instrumental) {
@@ -589,6 +751,8 @@ impl App {
         } else if self.lyrics.as_ref().is_none_or(|l| l.lines.is_empty()) {
             let status = if self.status.is_empty() { "no lyrics found".to_string() } else { self.status.clone() };
             self.draw_message(&mut cv, shade, center, now, "♪", &status, "r to search again", false);
+        } else if self.sync.is_some() {
+            self.draw_sync(&mut cv, shade, cols, top, bottom, center);
         } else {
             self.draw_lyrics(&mut cv, shade, cols, top, bottom, center, pos, dt, now);
         }
@@ -682,6 +846,10 @@ impl App {
         cv.put(row, start, &chars, Paint::Each(colors), false);
         cv.put_str(row, start - left.len() as i64 - 2, &left, Paint::One(shade.of(pal.subtext, 0.7)), false);
         cv.put_str(row, start + bar_w + 2, &right, Paint::One(shade.of(pal.subtext, 0.7)), false);
+        if let Some(v) = &self.update_note {
+            let note = format!("{v} available · lyrics --update");
+            cv.put_str(rows as i64 - 1, 2, &note, Paint::One(shade.of(pal.faint, 1.0)), false);
+        }
         if let Some(lyr) = &self.lyrics {
             if !lyr.source.is_empty() {
                 let mut tag = format!("{} · {}", if lyr.synced { "synced" } else { "unsynced" }, lyr.source);
@@ -690,6 +858,42 @@ impl App {
                 }
                 let col = (cols as i64 - text_width(&tag) as i64 - 2).max(0);
                 cv.put_str(rows as i64 - 1, col, &tag, Paint::One(shade.of(pal.faint, 1.0)), false);
+            }
+        }
+    }
+
+    fn draw_sync(&self, cv: &mut Canvas, shade: Shade, cols: usize, top: i64, bottom: i64, center: i64) {
+        let pal = &self.pal;
+        let Some(sy) = &self.sync else { return };
+        let k = sy.stamps.len();
+        let n = sy.lines.len();
+        let head = if sy.saved { format!("SYNCED  {n}/{n}") } else { format!("SYNC MODE  {k}/{n}") };
+        cv.centered(top, &head, Paint::One(shade.of(pal.tertiary, 1.0)), true);
+        let hint = if sy.uploading {
+            "sharing on lrclib.net… esc: stop"
+        } else if sy.saved {
+            "saved · u: share on lrclib.net (public) · any other key: done"
+        } else {
+            "space: this line starts now · ⌫ undo · ←/→ seek · esc cancel"
+        };
+        // one row above the toasts' row, so they never overlap
+        cv.centered(bottom - 3, &truncate(hint, cols.saturating_sub(4)), Paint::One(shade.of(pal.subtext, 0.8)), false);
+        let w = cols.saturating_sub(16).max(10);
+        for off in -5i64..=6 {
+            let i = k as i64 + off;
+            let row = center + off * 2;
+            if i < 0 || i >= n as i64 || row <= top || row >= bottom - 3 {
+                continue;
+            }
+            let i = i as usize;
+            let text = truncate(&sy.lines[i], w);
+            if i < k {
+                let ts = crate::sync::fmt_ts(sy.stamps[i]);
+                cv.centered(row, &format!("{ts} {text}"), Paint::One(shade.of(pal.subtext, 0.55)), false);
+            } else if i == k && !sy.saved {
+                cv.centered(row, &format!("▶ {text}"), Paint::One(shade.of(pal.primary, 1.0)), true);
+            } else {
+                cv.centered(row, &text, Paint::One(shade.of(pal.text, 0.5)), false);
             }
         }
     }
@@ -1118,11 +1322,26 @@ impl App {
             self.cava.stop();
             return;
         };
+        if self.want_term_colors {
+            self.pal = Palette::from_terminal(crate::term::query_colors());
+        }
+        if self.settings.update_check {
+            self.update_note = crate::update::known_newer();
+            let (tx, rx) = channel();
+            self.update_rx = Some(rx);
+            let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+                let _ = std::panic::catch_unwind(crate::update::check_now_if_due);
+                let _ = tx.send(crate::update::known_newer());
+            });
+        }
         if let Source::Live(w) = &mut self.source {
             w.wait_first(Duration::from_secs(1));
         }
         let mut last = self.now();
         while !QUIT.load(Ordering::SeqCst) {
+            if SUSPEND.swap(false, Ordering::SeqCst) {
+                term.suspend();
+            }
             if RESIZED.swap(false, Ordering::SeqCst) {
                 self.last_rows = None;
             }

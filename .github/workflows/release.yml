@@ -1,0 +1,79 @@
+# Builds release binaries when a version tag (v1.2.3) is pushed, and puts
+# them in a DRAFT release with SHA256SUMS and build provenance.
+#
+# Nothing is published from here: tools/release.sh (run on the maintainer's
+# machine) checks the draft, signs SHA256SUMS with the offline release key
+# and only then publishes. `lyrics --update` refuses anything unsigned, so a
+# hijacked repo or CI run can't ship an update to existing installs.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions: {}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version matches the tag
+        run: |
+          v="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml says $v, tag is $GITHUB_REF_NAME"; exit 1; }
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+      - name: Build (static)
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/lyrics-term --remap-path-prefix=/home/runner=/build
+        run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
+      - name: Selftest
+        run: |
+          b=target/${{ matrix.arch }}-unknown-linux-musl/release/lyrics
+          "$b" --selftest
+          cp "$b" lyrics-${{ matrix.arch }}-linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lyrics-${{ matrix.arch }}-linux
+          path: lyrics-${{ matrix.arch }}-linux
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write      # create the draft release
+      id-token: write      # build provenance
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lyrics-*-linux
+          merge-multiple: true
+      - name: Checksums
+        run: sha256sum lyrics-x86_64-linux lyrics-aarch64-linux > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: lyrics-*-linux
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "lyrics-term ${GITHUB_REF_NAME#v}" --notes "Draft: waiting for the maintainer's signature." \
+            lyrics-x86_64-linux lyrics-aarch64-linux SHA256SUMS

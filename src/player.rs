@@ -110,7 +110,13 @@ struct Poller {
     prefer: Option<String>,
     proxies: HashMap<String, Proxy<'static>>,
     current: Option<String>,
+    /// players that answered slowly (a hung app), left alone for a while so
+    /// they can't stall every poll
+    slow: HashMap<String, Instant>,
 }
+
+const SLOW_CALL: Duration = Duration::from_millis(800);
+const SLOW_SKIP: Duration = Duration::from_secs(15);
 
 impl Poller {
     fn proxy(&mut self, name: &str) -> Option<&Proxy<'static>> {
@@ -131,29 +137,41 @@ impl Poller {
         self.proxies.get(name)
     }
 
-    fn list(&self) -> Vec<String> {
-        let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&self.conn) else { return vec![] };
-        let Ok(names) = dbus.list_names() else { return vec![] };
+    /// MPRIS players on the bus; None when the bus itself isn't answering.
+    fn list(&self) -> Option<Vec<String>> {
+        let dbus = zbus::blocking::fdo::DBusProxy::new(&self.conn).ok()?;
+        let names = dbus.list_names().ok()?;
         let mut out: Vec<String> = names
             .iter()
             .filter_map(|n| n.as_str().strip_prefix(PREFIX).map(str::to_string))
             .filter(|n| n != "playerctld") // a proxy for the others; would double them
             .collect();
         out.sort();
-        out
+        out.truncate(64); // a flood of fake players can't make polls endless
+        Some(out)
     }
 
     fn playing(&mut self, name: &str) -> bool {
-        self.proxy(name)
+        let t0 = Instant::now();
+        let r = self
+            .proxy(name)
             .and_then(|p| p.get_property::<String>("PlaybackStatus").ok())
-            .is_some_and(|s| s == "Playing")
+            .is_some_and(|s| s == "Playing");
+        if t0.elapsed() > SLOW_CALL {
+            self.slow.insert(name.to_string(), Instant::now());
+        }
+        r
+    }
+
+    fn is_slow(&self, name: &str) -> bool {
+        self.slow.get(name).is_some_and(|t| t.elapsed() < SLOW_SKIP)
     }
 
     /// The player to follow: the current one while it plays, else any
     /// playing one, else the current one, else the first.
-    fn choose(&mut self) -> Option<String> {
-        let live = self.list();
+    fn choose(&mut self, live: Vec<String>) -> Option<String> {
         self.proxies.retain(|k, _| live.contains(k));
+        self.slow.retain(|k, t| live.contains(k) && t.elapsed() < SLOW_SKIP);
         let cands: Vec<String> = live
             .into_iter()
             .filter(|n| self.prefer.as_deref().is_none_or(|p| n.starts_with(p)))
@@ -168,15 +186,15 @@ impl Poller {
             }
         }
         for n in &cands {
-            if self.playing(n) {
+            if Some(n) != cur.as_ref() && !self.is_slow(n) && self.playing(n) {
                 return Some(n.clone());
             }
         }
         cur.or_else(|| cands.first().cloned())
     }
 
-    fn poll(&mut self, seq: u64) -> Snapshot {
-        let name = self.choose();
+    fn poll(&mut self, seq: u64, live: Vec<String>) -> Snapshot {
+        let name = self.choose(live);
         self.current = name.clone();
         let mut snap = Snapshot { seq, name: name.clone(), at: Some(Instant::now()), ..Default::default() };
         let Some(name) = name else { return snap };
@@ -208,29 +226,56 @@ impl Poller {
     }
 }
 
-fn run_poller(prefer: Option<String>, shared: Arc<Mutex<Snapshot>>, rx: Receiver<Cmd>) {
-    let conn = zbus::blocking::connection::Builder::session()
+fn connect() -> Option<Connection> {
+    zbus::blocking::connection::Builder::session()
         .map(|b| b.method_timeout(Duration::from_secs(2)))
-        .and_then(|b| b.build());
-    let Ok(conn) = conn else {
-        if let Ok(mut s) = shared.lock() {
-            s.no_bus = true;
-            s.seq += 1;
-        }
-        return;
-    };
-    let mut poller = Poller { conn, prefer, proxies: HashMap::new(), current: None };
+        .and_then(|b| b.build())
+        .ok()
+}
+
+fn run_poller(prefer: Option<String>, shared: Arc<Mutex<Snapshot>>, rx: Receiver<Cmd>) {
+    let mut poller: Option<Poller> = None;
     let mut seq = 0;
+    let mut backoff = Duration::from_secs(1);
     loop {
         seq += 1;
-        let snap = poller.poll(seq);
+        // (re)connect: the session bus can restart under us, and a broken
+        // connection would otherwise show "nothing playing" forever
+        if poller.is_none() {
+            poller = connect().map(|conn| Poller {
+                conn,
+                prefer: prefer.clone(),
+                proxies: HashMap::new(),
+                current: None,
+                slow: HashMap::new(),
+            });
+        }
+        let live = poller.as_ref().and_then(Poller::list);
+        let snap = match (&mut poller, live) {
+            (Some(p), Some(live)) => {
+                backoff = Duration::from_secs(1);
+                p.poll(seq, live)
+            }
+            _ => {
+                poller = None;
+                Snapshot { seq, no_bus: true, ..Default::default() }
+            }
+        };
+        let wait = if snap.no_bus { backoff } else { POLL };
+        if snap.no_bus {
+            backoff = (backoff * 2).min(Duration::from_secs(10));
+        }
         match shared.lock() {
             Ok(mut s) => *s = snap,
             Err(_) => return,
         }
         // wait for the next poll, or act on a key right away and poll again
-        match rx.recv_timeout(POLL) {
-            Ok(cmd) => poller.command(cmd),
+        match rx.recv_timeout(wait) {
+            Ok(cmd) => {
+                if let Some(p) = &mut poller {
+                    p.command(cmd);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -282,10 +327,19 @@ impl PlayerWatch {
         };
         self.seen = snap.seq;
         self.no_bus = snap.no_bus;
+        let changed = snap.name != self.name || snap.track.as_ref().map(Track::id) != self.track.as_ref().map(Track::id);
         self.name = snap.name;
         self.track = snap.track;
         self.playing = snap.playing;
-        let (Some(real), Some(at)) = (snap.position, snap.at) else { return };
+        let (Some(real), Some(at)) = (snap.position, snap.at) else {
+            if changed {
+                // a player that doesn't report its position: start the new
+                // song at zero, not at the old song's time
+                self.pos = 0.0;
+                self.pos_at = snap.at.unwrap_or_else(Instant::now);
+            }
+            return;
+        };
         let guess = self.position_at(at);
         // Snap on seeks/pauses; otherwise ease toward the reported value so
         // the lyrics don't jitter with the player's coarse updates.

@@ -1,5 +1,5 @@
-//! Colours: the DankMaterialShell / matugen palette when there is one (and
-//! it's followed live), else a built-in dark palette.
+//! Colours: the DankMaterialShell / matugen palette, a pywal palette (both
+//! followed live), the terminal's own colours, or a built-in dark palette.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -41,9 +41,31 @@ pub fn palette_file() -> PathBuf {
     home().join(".cache/DankMaterialShell/dms-colors.json")
 }
 
+pub fn wal_file() -> PathBuf {
+    home().join(".cache/wal/colors.json")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Dms,
+    Wal,
+    Fixed,
+}
+
+/// The terminal's answers to colour queries (see term::query_colors).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TermColors {
+    pub fg: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    pub blue: Option<Rgb>,
+    pub magenta: Option<Rgb>,
+    pub cyan: Option<Rgb>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Palette {
     pub file: PathBuf,
+    kind: Kind,
     mtime: Option<SystemTime>,
     pub bg: Rgb,
     pub primary: Rgb,
@@ -58,7 +80,40 @@ pub struct Palette {
     pub white: Rgb,
 }
 
+fn fallback(name: &str) -> Rgb {
+    let v = FALLBACK.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
+    hex_rgb(v).unwrap()
+}
+
+/// A full palette from a few base colours (pywal, terminal): accents as
+/// given, the greys mixed between text and background.
+fn from_base(file: PathBuf, kind: Kind, mtime: Option<SystemTime>, bg: Rgb, fg: Rgb, blue: Rgb, magenta: Rgb, cyan: Rgb) -> Palette {
+    // too little contrast (unset or broken values): the built-in look instead
+    let lum = |c: Rgb| 0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2;
+    let (bg, fg) = if (lum(fg) - lum(bg)).abs() < 60.0 { (fallback("background"), fallback("on_surface")) } else { (bg, fg) };
+    Palette {
+        file,
+        kind,
+        mtime,
+        bg,
+        primary: blue,
+        tertiary: magenta,
+        secondary: cyan,
+        text: fg,
+        subtext: mix(fg, bg, 0.22),
+        outline: mix(fg, bg, 0.45),
+        faint: mix(fg, bg, 0.68),
+        white: mix(fg, (255.0, 255.0, 255.0), 0.6),
+    }
+}
+
 impl Palette {
+    pub fn builtin() -> Palette {
+        let mut p = Palette::load(PathBuf::new());
+        p.kind = Kind::Fixed;
+        p
+    }
+
     pub fn load(file: PathBuf) -> Palette {
         let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
         let data = if mtime.is_some() { read_json(&file) } else { None };
@@ -69,17 +124,12 @@ impl Palette {
         });
         // a broken or missing value falls back on its own
         let col = |name: &str| -> Rgb {
-            let fallback = FALLBACK.iter().find(|(k, _)| *k == name).map(|(_, v)| *v).unwrap();
-            theme
-                .as_ref()
-                .and_then(|t| t.get(name))
-                .and_then(|v| v.as_str())
-                .and_then(hex_rgb)
-                .unwrap_or_else(|| hex_rgb(fallback).unwrap())
+            theme.as_ref().and_then(|t| t.get(name)).and_then(|v| v.as_str()).and_then(hex_rgb).unwrap_or_else(|| fallback(name))
         };
         let text = col("on_surface");
         Palette {
             file,
+            kind: Kind::Dms,
             mtime,
             bg: col("background"),
             primary: col("primary"),
@@ -93,10 +143,47 @@ impl Palette {
         }
     }
 
+    /// pywal's colors.json: special.background/foreground, colors.color0-15.
+    pub fn load_wal(file: PathBuf) -> Palette {
+        let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        let data = if mtime.is_some() { read_json(&file) } else { None };
+        let get = |sect: &str, k: &str| -> Option<Rgb> { data.as_ref()?.get(sect)?.get(k)?.as_str().and_then(hex_rgb) };
+        from_base(
+            file.clone(),
+            Kind::Wal,
+            mtime,
+            get("special", "background").unwrap_or_else(|| fallback("background")),
+            get("special", "foreground").unwrap_or_else(|| fallback("on_surface")),
+            get("colors", "color4").unwrap_or_else(|| fallback("primary")),
+            get("colors", "color5").unwrap_or_else(|| fallback("tertiary")),
+            get("colors", "color6").unwrap_or_else(|| fallback("secondary")),
+        )
+    }
+
+    pub fn from_terminal(t: TermColors) -> Palette {
+        from_base(
+            PathBuf::new(),
+            Kind::Fixed,
+            None,
+            t.bg.unwrap_or_else(|| fallback("background")),
+            t.fg.unwrap_or_else(|| fallback("on_surface")),
+            t.blue.unwrap_or_else(|| fallback("primary")),
+            t.magenta.unwrap_or_else(|| fallback("tertiary")),
+            t.cyan.unwrap_or_else(|| fallback("secondary")),
+        )
+    }
+
+    /// Follows the palette file: a new wallpaper re-colours at once.
     pub fn refresh(&mut self) {
+        if self.kind == Kind::Fixed {
+            return;
+        }
         let m = std::fs::metadata(&self.file).and_then(|m| m.modified()).ok();
         if m.is_some() && m != self.mtime {
-            *self = Palette::load(self.file.clone());
+            *self = match self.kind {
+                Kind::Wal => Palette::load_wal(self.file.clone()),
+                _ => Palette::load(self.file.clone()),
+            };
         }
     }
 }

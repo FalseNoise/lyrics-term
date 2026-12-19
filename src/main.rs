@@ -3,14 +3,18 @@
 mod app;
 mod big;
 mod cava;
+mod line;
 mod lrc;
 mod octants;
 mod palette;
 mod player;
 mod selftest;
+mod settings;
 mod sources;
+mod sync;
 mod term;
 mod text;
+mod update;
 
 const HELP: &str = "lyrics — synced lyrics for whatever is playing, drawn in the terminal.
 
@@ -23,10 +27,19 @@ Colors follow the DankMaterialShell / matugen palette and update with it.
 Keys:  q quit   space play/pause   ←/→ seek 5s   +/- (or ↑/↓) nudge sync 0.1s
        0 reset sync   r refetch lyrics   h hide/show header and progress bar
        p toggle big bouncy lyrics   c toggle the cava visualizer
+       s sync mode: tap space as each line starts to time lyrics yourself
+         (saved for you; u u shares them on lrclib.net)
 
 Usage: lyrics [-p PLAYER]   (PLAYER as listed by `playerctl -l`, prefix ok)
+       lyrics --line [--json] [-p PLAYER]
+                           (just the current line on stdout, for status bars)
        lyrics --selftest   (offline checks, no player or network needed)
-       lyrics --version";
+       lyrics --update     (install the newest release; signature-checked)
+       lyrics --version
+
+Settings: ~/.config/lyrics-term/settings.json (p, c and h are remembered).
+Set LYRICS_NO_UPDATE_CHECK=1 or \"update_check\": false to stop the daily
+look for a new version.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,19 +65,46 @@ fn main() {
             }
             return;
         }
-        Some("--selftest") => std::process::exit(if selftest::run() == 0 { 0 } else { 1 }),
-        Some("-p") | Some("--player") => match args.get(1) {
-            Some(p) => prefer = Some(p.clone()),
-            None => {
-                eprintln!("lyrics: -p needs a player name");
-                std::process::exit(2);
+        Some("--update") => match update::self_update(args.get(1).map(String::as_str) == Some("--force")) {
+            Ok(msg) => {
+                println!("{msg}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("lyrics: {e}");
+                std::process::exit(1);
             }
         },
-        Some(other) => {
-            eprintln!("lyrics: unknown option {other:?} (see --help)");
-            std::process::exit(2);
+        Some("--selftest") => std::process::exit(if selftest::run() == 0 { 0 } else { 1 }),
+        _ => {}
+    }
+    // the rest: -p PLAYER, --line, --json, in any order
+    let (mut line, mut json) = (false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-p" | "--player" => match it.next() {
+                Some(p) if !p.is_empty() && p.len() <= 200 => prefer = Some(p.clone()),
+                _ => {
+                    eprintln!("lyrics: -p needs a player name");
+                    std::process::exit(2);
+                }
+            },
+            "--line" => line = true,
+            "--json" => json = true,
+            other => {
+                eprintln!("lyrics: unknown option {:?} (see --help)", text::clean_text(other, 60));
+                std::process::exit(2);
+            }
         }
-        None => {}
+    }
+    if json && !line {
+        eprintln!("lyrics: --json goes with --line");
+        std::process::exit(2);
+    }
+    if line {
+        line::run(prefer, json);
+        return;
     }
     if !term::is_tty() {
         eprintln!("lyrics: needs a terminal");
