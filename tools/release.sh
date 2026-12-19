@@ -61,6 +61,7 @@ for b in lyrics-x86_64-linux lyrics-aarch64-linux; do
     gh attestation verify "$b" -R "$REPO" >/dev/null || die "no valid build provenance for $b"
     if grep -aq '/home/' "$b"; then die "$b contains /home/ paths"; fi
 done
+chmod +x lyrics-x86_64-linux lyrics-aarch64-linux
 ./lyrics-x86_64-linux --version | grep -qx "lyrics-term ${tag#v}" || die "x86_64 binary reports the wrong version"
 ./lyrics-x86_64-linux --selftest >/dev/null || die "x86_64 binary fails its selftest"
 
