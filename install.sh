@@ -99,6 +99,11 @@ if python3 -c 'import gi; gi.require_version("Playerctl", "2.0"); from gi.reposi
 else
     warn "python can't load Playerctl yet; lyrics won't start until PyGObject + playerctl are installed"
 fi
+if python3 "$TARGET" --selftest >/dev/null 2>&1; then
+    say "selftest passed"
+else
+    warn "selftest failed; run  lyrics --selftest  to see which check"
+fi
 python3 -c 'import numpy, PIL' 2>/dev/null || warn "no numpy/pillow: works, but without the big bouncy line"
 command -v cava >/dev/null 2>&1 || warn "no cava: works, but without the visualizer"
 
