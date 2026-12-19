@@ -303,6 +303,9 @@ pub struct PlayerWatch {
     pub playing: bool,
     pub no_bus: bool,
     rate: f64,
+    /// a small extra speed (+-MAX_CORR) that eases our clock onto the
+    /// player's instead of stepping it there
+    corr: f64,
     pos: f64,
     pos_at: Instant,
     /// the last position handed out; while a song plays on, the shown
@@ -316,8 +319,14 @@ pub struct PlayerWatch {
 /// averaged in gently instead: jumping to each report made the lyrics flip
 /// back and forth between two lines.
 const SEEK_JUMP: f64 = 1.5;
-/// How much of a small disagreement is taken in per report (~every 0.3 s).
-const SLEW: f64 = 0.15;
+/// A small disagreement is never stepped away: the clock runs a little fast
+/// or slow until it's gone, aiming to close it over CATCH_UP_SECS but never
+/// more than MAX_CORR off normal speed (6 % is invisible; a step isn't).
+const CATCH_UP_SECS: f64 = 2.0;
+const MAX_CORR: f64 = 0.06;
+/// The correction only runs this long past the last report, so a player
+/// that stops answering can't drag the clock off.
+const CORR_HOLD_SECS: f64 = 1.0;
 
 impl PlayerWatch {
     pub fn new(prefer: Option<String>) -> PlayerWatch {
@@ -337,6 +346,7 @@ impl PlayerWatch {
             playing: false,
             no_bus: false,
             rate: 1.0,
+            corr: 0.0,
             pos: 0.0,
             pos_at: Instant::now(),
             floor: std::cell::Cell::new(f64::NEG_INFINITY),
@@ -355,6 +365,7 @@ impl PlayerWatch {
             playing: false,
             no_bus: false,
             rate: 1.0,
+            corr: 0.0,
             pos: 0.0,
             pos_at: Instant::now(),
             floor: std::cell::Cell::new(f64::NEG_INFINITY),
@@ -410,20 +421,24 @@ impl PlayerWatch {
         if changed || !was_playing || !self.playing || err.abs() > SEEK_JUMP {
             self.jump(real, at); // new song, pause/resume or a seek
         } else {
-            self.pos = guess + err * SLEW;
+            // carry on from exactly where the clock is (no step) and steer
+            self.pos = guess;
             self.pos_at = at;
+            self.corr = (err / CATCH_UP_SECS).clamp(-MAX_CORR, MAX_CORR);
         }
     }
 
     fn jump(&mut self, pos: f64, at: Instant) {
         self.pos = pos;
         self.pos_at = at;
+        self.corr = 0.0;
         self.floor.set(f64::NEG_INFINITY);
     }
 
     fn position_at(&self, t: Instant) -> f64 {
         if self.playing {
-            self.pos + t.saturating_duration_since(self.pos_at).as_secs_f64() * self.rate
+            let el = t.saturating_duration_since(self.pos_at).as_secs_f64();
+            self.pos + (el + el.min(CORR_HOLD_SECS) * self.corr) * self.rate
         } else {
             self.pos
         }

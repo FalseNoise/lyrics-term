@@ -590,6 +590,7 @@ pub fn run() -> usize {
             (rng % 1000) as f64 / 1000.0 * 0.8 - 0.4
         };
         let (mut last, mut backwards, mut worst) = (f64::MIN, 0, 0.0f64);
+        let (mut slowest, mut fastest) = (f64::MAX, 0.0f64);
         for k in 0..400 {
             let t = k as f64 * 0.3;
             w.feed(tr.clone(), true, Some(t + noise()), at(t));
@@ -599,6 +600,12 @@ pub fn run() -> usize {
                 if p < last {
                     backwards += 1;
                 }
+                if k > 0 {
+                    // speed over this 25 ms frame, report moments included
+                    let speed = (p - last) / 0.025;
+                    slowest = slowest.min(speed);
+                    fastest = fastest.max(speed);
+                }
                 last = p;
                 if k > 20 {
                     worst = worst.max((p - tt).abs());
@@ -606,6 +613,23 @@ pub fn run() -> usize {
             }
         }
         t.check(&format!("wobbly reports: never steps back, stays within {:.2} s of the truth", worst), backwards == 0 && worst < 0.3);
+        t.check(
+            &format!("wobbly reports: the clock glides (speed {slowest:.3}x..{fastest:.3}x, no hops or stalls)"),
+            slowest > 0.93 && fastest < 1.07,
+        );
+        // a player 1 s ahead (under the seek threshold) is caught up smoothly
+        let mut w = PlayerWatch::detached();
+        w.feed(tr.clone(), true, Some(50.0), at(0.0));
+        let (mut last, mut smooth) = (50.0, true);
+        for k in 1..100 {
+            let tt = k as f64 * 0.3;
+            w.feed(tr.clone(), true, Some(50.0 + tt + 1.0), at(tt));
+            let p = w.position_at_for_test(at(tt));
+            smooth &= (p - last - 0.3).abs() < 0.3 * 0.07;
+            last = p;
+        }
+        let caught = (w.position_at_for_test(at(29.7)) - (50.0 + 29.7 + 1.0)).abs() < 0.05;
+        t.check("a 1 s drift is caught up without a jump", smooth && caught);
         // a real seek back, a pause and a new song all jump at once
         let mut w = PlayerWatch::detached();
         for k in 0..20 {
