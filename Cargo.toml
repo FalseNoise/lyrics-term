@@ -4,6 +4,8 @@ version = "2.0.0"
 edition = "2021"
 description = "Synced lyrics for whatever is playing, in the terminal"
 license = "MIT"
+repository = "https://github.com/FalseNoise/lyrics-term"
+readme = "README.md"
 publish = false
 
 [[bin]]
