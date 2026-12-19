@@ -194,6 +194,18 @@ fn route(path: &str, port: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
         (200, vec![], body.to_string().into_bytes())
     } else if path.starts_with("/ovh/") {
         (404, vec![], b"{\"error\": \"No lyrics found\"}".to_vec())
+    } else if path.starts_with("/api/search?") && path.contains("Cut") {
+        // two cuts of a song: the extended one (208 s) and, for TwoCuts, the
+        // one that's playing (201 s; the test track is 200 s)
+        let hit = |d: i64, first: &str| serde_json::json!({
+            "trackName": if path.contains("TwoCuts") { "TwoCuts" } else { "OneCut" }, "artistName": "Band", "duration": d,
+            "syncedLyrics": format!("[00:30.00]{first}\n[00:34.00]next"), "plainLyrics": format!("{first}\nnext"),
+        });
+        let mut hits = vec![hit(208, "extended")];
+        if path.contains("TwoCuts") {
+            hits.push(hit(201, "this cut"));
+        }
+        (200, vec![], serde_json::Value::Array(hits).to_string().into_bytes())
     } else if path.starts_with("/api/search?") {
         (200, vec![], b"[]".to_vec())
     } else if path.starts_with("/api/") {
@@ -399,6 +411,10 @@ pub fn run() -> usize {
     std::fs::write(d.join("user-lrc").join(format!("{}.lrc", track_key(&track("Known")))), "[00:02.00]my own timing").unwrap();
     let (l10, _) = find_lyrics_at(&track("Known"), false, &look(&cache, &api, None));
     t.check("lyrics you synced yourself win over lrclib", l10.is_some_and(|l| l.source == "your sync"));
+    let (l11, _) = find_lyrics_at(&track("TwoCuts"), false, &look(&d.join("c7"), &api, None));
+    t.check("synced lyrics come from the cut with the same length", l11.is_some_and(|l| l.synced && l.lines[0].text.iter().collect::<String>() == "this cut"));
+    let (l12, _) = find_lyrics_at(&track("OneCut"), false, &look(&d.join("c8"), &api, None));
+    t.check("another cut's timing isn't trusted (plain text instead)", l12.is_some_and(|l| !l.synced && l.lines[0].text.iter().collect::<String>() == "extended"));
     t.check("track keys are stable", track_key(&track("Known")) == track_key(&track("Known")) && track_key(&track("Known")).len() == 20);
 
     println!("genius");

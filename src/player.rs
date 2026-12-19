@@ -208,18 +208,22 @@ impl Poller {
         let has = !track.title.is_empty() || !track.artist.is_empty();
         snap.track = has.then_some(track);
         snap.playing = p.get_property::<String>("PlaybackStatus").is_ok_and(|s| s == "Playing");
+        // stamp the position with the middle of its own round trip, not the
+        // end of the whole poll: a slow player otherwise made lyrics run late
+        let t0 = Instant::now();
         snap.position = p
             .get_property::<OwnedValue>("Position")
             .ok()
             .and_then(|v| value_num(&v))
             .map(|us| us.max(0.0) / 1e6);
+        let read_at = t0 + t0.elapsed() / 2;
         // playback speed (1.0 unless the player is set faster or slower)
         snap.rate = p
             .get_property::<OwnedValue>("Rate")
             .ok()
             .and_then(|v| value_num(&v))
             .filter(|r| (0.1..=4.0).contains(r));
-        snap.at = Some(Instant::now());
+        snap.at = Some(read_at);
         snap
     }
 
@@ -460,5 +464,47 @@ impl PlayerWatch {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    /// Compares the shown clock with fresh `playerctl position` readings while
+    /// a real player plays (read-only). LYRICS_LIVE_CLOCK=<seconds> to run.
+    #[test]
+    fn clock_matches_real_player() {
+        let Some(secs) = std::env::var("LYRICS_LIVE_CLOCK").ok().and_then(|s| s.parse::<f64>().ok()) else { return };
+        let mut w = PlayerWatch::new(std::env::var("LYRICS_LIVE_PLAYER").ok());
+        w.wait_first(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(500));
+        w.poll();
+        assert!(w.playing, "start a song first: the player is paused");
+        let t_end = Instant::now() + Duration::from_secs_f64(secs);
+        let (mut errs, mut back, mut last) = (Vec::new(), 0, f64::NEG_INFINITY);
+        while Instant::now() < t_end {
+            for _ in 0..20 {
+                w.poll();
+                let p = w.position();
+                if p < last - 1e-9 {
+                    back += 1;
+                }
+                last = p;
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            let t0 = Instant::now();
+            let out = std::process::Command::new("playerctl").args(["position"]).output().unwrap();
+            let mid = t0 + t0.elapsed() / 2;
+            let Ok(real) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() else { continue };
+            w.poll();
+            let ours = w.position_at_for_test(mid);
+            errs.push(ours - real);
+        }
+        let n = errs.len() as f64;
+        let mean = errs.iter().sum::<f64>() / n;
+        let max = errs.iter().fold(0.0f64, |m, e| m.max(e.abs()));
+        eprintln!("samples {n}  mean error {:+.3} s  worst {:.3} s  steps back {back}", mean, max);
+        assert!(max < 0.25 && back == 0);
     }
 }

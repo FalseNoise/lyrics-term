@@ -424,6 +424,10 @@ pub fn urlencode(pairs: &[(&str, &str)]) -> String {
     pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
 }
 
+/// How far a search hit's length may be from the song's for its timing to
+/// be trusted (lrclib's own /get allows 2 s).
+pub const SYNC_DURATION_SLACK: f64 = 3.0;
+
 pub fn from_lrclib(track: &Track, base: &str) -> Result<Option<LrcResult>, HttpError> {
     let dur = if track.length > 0.0 { Some(track.length.round_ties_even() as i64) } else { None };
     let dur_s = dur.map(|d| d.to_string());
@@ -474,6 +478,18 @@ pub fn from_lrclib(track: &Track, base: &str) -> Result<Option<LrcResult>, HttpE
         }
         if !results.is_empty() {
             break;
+        }
+    }
+    // synced lines from another cut of the song (radio edit, extended
+    // intro) run early or late the whole way through, so a search hit only
+    // keeps its timing when its length matches this song's within a few
+    // seconds; otherwise only its plain text is used
+    let mut results = results;
+    for r in &mut results {
+        if let (Some(d), Some(rd)) = (dur, r.duration) {
+            if (rd - d as f64).abs() > SYNC_DURATION_SLACK && r.plain.as_deref().is_some_and(|x| !x.trim().is_empty()) {
+                r.synced = None;
+            }
         }
     }
     let score = |r: &LrcResult| -> f64 {

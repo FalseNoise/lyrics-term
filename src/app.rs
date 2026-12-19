@@ -197,7 +197,6 @@ pub struct App {
     pub settings: Settings,
     /// the palette should come from the terminal, asked once it's set up
     want_term_colors: bool,
-    /// "v2.1.0" when a newer release is known
     pub sync: Option<crate::sync::Sync>,
     publish_rx: Option<Receiver<Result<(), String>>>,
     publish_cancel: Arc<std::sync::atomic::AtomicBool>,
