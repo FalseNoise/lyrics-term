@@ -450,16 +450,32 @@ pub fn from_lrclib(track: &Track, base: &str) -> Result<Option<LrcResult>, HttpE
             }
         }
     }
-    let q: Vec<(&str, &str)> = if !track.artist.is_empty() {
-        vec![("track_name", ct.as_str()), ("artist_name", track.artist.as_str())]
+    let first_artist = track.artist.split(", ").next().unwrap_or("").to_string();
+    let both = format!("{first_artist} {ct}");
+    let mut searches: Vec<Vec<(&str, &str)>> = Vec::new();
+    if !track.artist.is_empty() {
+        searches.push(vec![("track_name", ct.as_str()), ("artist_name", track.artist.as_str())]);
+        // artist spelled differently there ("X feat. Y", "X - Topic"): free text
+        searches.push(vec![("q", both.trim())]);
     } else {
-        vec![("q", ct.as_str())]
-    };
-    let results = http_json(&format!("{base}/search?{}", urlencode(&q)), 4)?;
-    let results: Vec<LrcResult> = match results {
-        Some(Value::Array(a)) => a.iter().take(200).filter_map(LrcResult::from_json).collect(),
-        _ => vec![],
-    };
+        searches.push(vec![("q", ct.as_str())]);
+    }
+    let mut results: Vec<LrcResult> = Vec::new();
+    for q in searches {
+        if let Some(Value::Array(a)) = http_json(&format!("{base}/search?{}", urlencode(&q)), 4)? {
+            results = a.iter().take(200).filter_map(LrcResult::from_json).collect();
+            // free-text hits must still be this song
+            if q[0].0 == "q" {
+                results.retain(|r| {
+                    let (ra, rt) = (r.artist_name.as_deref().unwrap_or(""), r.track_name.as_deref().unwrap_or(""));
+                    crate::genius::matches(track, ra, rt)
+                });
+            }
+        }
+        if !results.is_empty() {
+            break;
+        }
+    }
     let score = |r: &LrcResult| -> f64 {
         let mut s = 0.0;
         if r.synced.as_deref().is_some_and(|x| !x.is_empty()) {
@@ -507,22 +523,44 @@ pub fn user_lrc_dir() -> PathBuf {
     }
 }
 
+/// Which optional sources the settings allow.
+#[derive(Clone, Copy, Debug)]
+pub struct Sources {
+    pub ovh: bool,
+    pub genius: bool,
+}
+
 /// Where to look; tests point these at local servers and temp folders.
 pub struct Lookup {
     pub cache: PathBuf,
     pub user_lrc: PathBuf,
     pub lrclib: String,
-    /// lyrics.ovh, asked when lrclib has nothing (None = off)
+    /// lyrics.ovh, asked when lrclib and Genius have nothing (None = off)
     pub ovh: Option<String>,
+    /// Genius (api base, page prefix), asked when lrclib has nothing
+    pub genius: Option<(String, String)>,
 }
 
 impl Lookup {
-    pub fn new(extra_sources: bool) -> Lookup {
+    /// The sources this lookup asks, e.g. "lrclib,genius,ovh".
+    pub fn sources_tag(&self) -> String {
+        let mut t = vec!["lrclib"];
+        if self.genius.is_some() {
+            t.push("genius");
+        }
+        if self.ovh.is_some() {
+            t.push("ovh");
+        }
+        t.join(",")
+    }
+
+    pub fn new(src: Sources) -> Lookup {
         Lookup {
             cache: cache_dir(),
             user_lrc: user_lrc_dir(),
             lrclib: LRCLIB.into(),
-            ovh: extra_sources.then(|| LYRICS_OVH.into()),
+            ovh: src.ovh.then(|| LYRICS_OVH.into()),
+            genius: src.genius.then(|| (crate::genius::GENIUS_API.into(), crate::genius::GENIUS_PAGES.into())),
         }
     }
 }
@@ -558,8 +596,8 @@ pub fn from_ovh(track: &Track, base: &str) -> Result<Option<String>, HttpError> 
 }
 
 /// (lyrics, status message).
-pub fn find_lyrics(track: &Track, refetch: bool, extra_sources: bool) -> (Option<Lyrics>, String) {
-    find_lyrics_at(track, refetch, &Lookup::new(extra_sources))
+pub fn find_lyrics(track: &Track, refetch: bool, src: Sources) -> (Option<Lyrics>, String) {
+    find_lyrics_at(track, refetch, &Lookup::new(src))
 }
 
 pub fn find_lyrics_at(track: &Track, refetch: bool, at: &Lookup) -> (Option<Lyrics>, String) {
@@ -597,12 +635,17 @@ pub fn find_lyrics_at(track: &Track, refetch: bool, at: &Lookup) -> (Option<Lyri
         if let Some(cached) = read_json(&file) {
             let none_flag = cached.get("_none").is_some_and(|v| v.as_bool() == Some(true) || v.as_i64().is_some_and(|i| i != 0));
             if none_flag {
-                let at = json_num(cached.get("_at")).unwrap_or(0.0);
-                negative = now_secs() - at <= NEGATIVE_CACHE_SECS;
+                let at_t = json_num(cached.get("_at")).unwrap_or(0.0);
+                // a source switched on since then hasn't been asked yet
+                let tried = cached.get("_tried").and_then(Value::as_str).unwrap_or("lrclib");
+                let untried = at.sources_tag().split(',').any(|src| !tried.split(',').any(|t| t == src));
+                negative = now_secs() - at_t <= NEGATIVE_CACHE_SECS && !untried;
             } else {
                 res = LrcResult::from_json(&cached);
-                if cached.get("_source").and_then(Value::as_str) == Some("lyrics.ovh") {
-                    source = "lyrics.ovh";
+                match cached.get("_source").and_then(Value::as_str) {
+                    Some("lyrics.ovh") => source = "lyrics.ovh",
+                    Some("genius") => source = "genius",
+                    _ => {}
                 }
             }
         }
@@ -614,26 +657,40 @@ pub fn find_lyrics_at(track: &Track, refetch: bool, at: &Lookup) -> (Option<Lyri
                 res = Some(r);
             }
             Ok(None) => {
-                // lrclib has nothing: try lyrics.ovh (plain lyrics), if allowed
-                let ovh = match &at.ovh {
-                    Some(base) => from_ovh(track, base),
-                    None => Ok(None),
-                };
-                match ovh {
-                    Ok(Some(text)) => {
+                // lrclib has nothing: plain lyrics from Genius, then lyrics.ovh
+                let mut down = false;
+                let mut found: Option<(String, &str)> = None;
+                if let Some((api, pages)) = &at.genius {
+                    match crate::genius::from_genius(track, api, pages) {
+                        Ok(Some(t)) => found = Some((t, "genius")),
+                        Ok(None) => {}
+                        Err(_) => down = true,
+                    }
+                }
+                if found.is_none() {
+                    if let Some(base) = &at.ovh {
+                        match from_ovh(track, base) {
+                            Ok(Some(t)) => found = Some((t, "lyrics.ovh")),
+                            Ok(None) => {}
+                            Err(_) => down = true,
+                        }
+                    }
+                }
+                match found {
+                    Some((text, src)) => {
                         let r = LrcResult { plain: Some(text), ..Default::default() };
                         let mut j = r.to_json();
-                        j["_source"] = json!("lyrics.ovh");
+                        j["_source"] = json!(src);
                         write_json_atomic(&file, &j);
                         res = Some(r);
-                        source = "lyrics.ovh";
+                        source = src;
                     }
-                    Ok(None) => {
-                        write_json_atomic(&file, &json!({"_none": true, "_at": now_secs()}));
+                    // a source that was down isn't remembered as "none"
+                    None if down => return (None, "no lyrics found".into()),
+                    None => {
+                        write_json_atomic(&file, &json!({"_none": true, "_at": now_secs(), "_tried": at.sources_tag()}));
                         negative = true;
                     }
-                    // not cached as "none": lyrics.ovh may just be down
-                    Err(_) => return (None, "no lyrics found".into()),
                 }
             }
             Err(HttpError::TooBig) => return (None, "lrclib's answer was too big, skipped".into()),

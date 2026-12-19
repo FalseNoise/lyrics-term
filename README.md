@@ -3,7 +3,8 @@
 Synced lyrics for whatever you're playing, right in your terminal. One small Rust program, nothing else to install.
 
 - Follows the active player on Linux (Spotify, browsers, Audacious, mpv, anything that speaks MPRIS)
-- Lyrics come from a `.lrc` file next to the song, lyrics you synced yourself, lyrics in the file's tags, [lrclib.net](https://lrclib.net), or [lyrics.ovh](https://lyrics.ovh) as a last resort (all cached)
+- Lyrics come from, in order: a `.lrc` file next to the song, lyrics you synced yourself, lyrics in the file's tags, [lrclib.net](https://lrclib.net) (several kinds of search), then plain lyrics from [Genius](https://genius.com) or [lyrics.ovh](https://lyrics.ovh). Everything is cached
+- Steady even when a player's position reports wobble (Audacious's do): lines never flip back and forth
 - Word-timed lyrics are sung word by word, with a big bouncy current line
 - **Sync mode**: no timed lyrics for a song? Tap along once and they're timed, and you can share them on lrclib for everyone
 - Colours follow DankMaterialShell or pywal (live, as your wallpaper changes), otherwise your terminal's own colours
@@ -83,13 +84,14 @@ Waybar example:
   "header": true,
   "colors": "auto",
   "extra_sources": true,
+  "genius": true,
   "update_check": true
 }
 ```
 
 - `colors`: `auto` (DankMaterialShell, then pywal, then your terminal's colours), `dms`, `wal`, `terminal` or `builtin`
 - `big`: leave it out to decide by terminal. It starts on in foot, kitty, ghostty and WezTerm, which draw the octant characters it's made of; elsewhere press `p` to try it
-- `extra_sources`: ask lyrics.ovh when lrclib has nothing
+- `genius` / `extra_sources`: ask Genius / lyrics.ovh for plain lyrics when lrclib has nothing (Genius is read from its song pages, so if Genius changes them it may stop finding things until lyrics-term is updated)
 
 ## Notes
 
@@ -106,8 +108,9 @@ Lyrics on lrclib are user-submitted and any app can set its own track title, so 
 - A broken cache, settings file, palette or player can't crash it, and files are written atomically
 - A frozen player can't freeze the screen, and a lost D-Bus connection reconnects by itself
 - Releases are built by GitHub Actions and then signed offline with a key that never touches GitHub. `lyrics --update` and the installer refuse anything that isn't signed with it, so even a hijacked repo couldn't push a bad update
+- Genius pages are read by a small, size-capped scanner that keeps only the lyrics, and search hits must match the artist and title, so a translation or another song is never shown
 
-Check it on your machine with `lyrics --selftest`: 85 offline checks in a few seconds, no player or internet needed.
+Check it on your machine with `lyrics --selftest`: 96 offline checks in a few seconds, no player or internet needed.
 
 ## Uninstall
 

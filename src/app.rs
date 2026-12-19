@@ -425,7 +425,7 @@ impl App {
         }
         let cur = self.gen.clone();
         let tx = self.results_tx.clone();
-        let extra = self.settings.extra_sources;
+        let extra = self.settings.sources();
         let _ = std::thread::Builder::new().name("fetch".into()).spawn(move || {
             for attempt in 0..6u64 {
                 let found = std::panic::catch_unwind(|| find_lyrics(&track, refetch, extra));

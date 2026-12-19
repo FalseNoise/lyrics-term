@@ -65,7 +65,7 @@ pub fn run(prefer: Option<String>, as_json: bool) {
             lyrics = None;
             if let Some(t) = watch.track.clone() {
                 offset = load_offsets(&offsets_file()).get(&track_key(&t)).copied().unwrap_or(0.0);
-                let (tx, g, extra) = (tx.clone(), gen, settings.extra_sources);
+                let (tx, g, extra) = (tx.clone(), gen, settings.sources());
                 let _ = std::thread::Builder::new().name("fetch".into()).spawn(move || {
                     let found = std::panic::catch_unwind(|| find_lyrics(&t, false, extra).0).ok().flatten();
                     let _ = tx.send((g, found));

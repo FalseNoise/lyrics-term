@@ -52,6 +52,8 @@ pub struct Settings {
     pub update_check: bool,
     /// ask lyrics.ovh (plain lyrics) when lrclib has nothing
     pub extra_sources: bool,
+    /// ask Genius (plain lyrics) when lrclib has nothing
+    pub genius: bool,
     pub colors: Colors,
     pub path: PathBuf,
 }
@@ -71,6 +73,7 @@ impl Default for Settings {
             header: true,
             update_check: true,
             extra_sources: true,
+            genius: true,
             colors: Colors::Auto,
             path: config_dir().join("settings.json"),
         }
@@ -101,6 +104,9 @@ impl Settings {
         if let Some(v) = flag("extra_sources") {
             s.extra_sources = v;
         }
+        if let Some(v) = flag("genius") {
+            s.genius = v;
+        }
         if let Some(c) = m.get("colors").and_then(Value::as_str).and_then(Colors::parse) {
             s.colors = c;
         }
@@ -116,9 +122,16 @@ impl Settings {
                 "header": self.header,
                 "update_check": self.update_check,
                 "extra_sources": self.extra_sources,
+                "genius": self.genius,
                 "colors": self.colors.name(),
             }),
         );
+    }
+}
+
+impl Settings {
+    pub fn sources(&self) -> crate::sources::Sources {
+        crate::sources::Sources { ovh: self.extra_sources, genius: self.genius }
     }
 }
 

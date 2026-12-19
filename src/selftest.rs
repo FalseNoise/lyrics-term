@@ -137,6 +137,12 @@ impl Server {
     }
 }
 
+const GENIUS_PAGE: &str = r#"<html><head><script>var x = '<div data-lyrics-container="true">FAKE from script</div>';</script></head><body>
+<!-- <div data-lyrics-container="true">FAKE from comment</div> -->
+<div data-lyrics-container="true" class="c"><div data-exclude-from-selection="true"><span>135 Contributors</span><div>Translations</div></div>[Verse 1]<br/>Hello &amp; welcome<br/><a href="/x"><span>to the <i>show</i></span></a><br><br>[Chorus]<br>Sing it &#x27;loud&#39; &lt;3 &#128512;<br>evil &#27;]0;pwned&#7; line</div>
+<div class="ad">Buy stuff</div>
+<div data-lyrics-container="true">Second part</div></body></html>"#;
+
 fn route(path: &str, port: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
     if let Some(rest) = path.strip_prefix("POST ") {
         if rest.starts_with("/api/request-challenge") {
@@ -168,6 +174,21 @@ fn route(path: &str, port: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
             "plainLyrics": "first line\nsecond line\nthird",
         });
         (200, vec![], body.to_string().into_bytes())
+    } else if path.starts_with("/genius/search/song?") {
+        let me = format!("http://127.0.0.1:{port}/");
+        let hit = |url: String, artist: &str, title: &str| serde_json::json!({"result": {"url": url, "title": title, "primary_artist": {"name": artist}, "lyrics_state": "complete"}});
+        let hits = if path.contains("OnlyGenius") {
+            vec![
+                hit("https://evil.example/Band-onlygenius-lyrics".into(), "Band", "OnlyGenius"),
+                hit(format!("{me}Genius-translations-band-onlygenius-lyrics"), "Genius Translations", "Band - OnlyGenius (Translation)"),
+                hit(format!("{me}Band-onlygenius-lyrics"), "Band", "OnlyGenius"),
+            ]
+        } else {
+            vec![hit(format!("{me}Someone-else-lyrics"), "Someone Else", "Other Song")]
+        };
+        (200, vec![], serde_json::json!({"response": {"sections": [{"hits": hits}]}}).to_string().into_bytes())
+    } else if path.starts_with("/Band-onlygenius-lyrics") {
+        (200, vec![], GENIUS_PAGE.as_bytes().to_vec())
     } else if path.starts_with("/ovh/Band/OnlyOvh") {
         let body = serde_json::json!({"lyrics": "Paroles de la chanson OnlyOvh par Band\r\nplain one\u{1b}[2J\r\nplain two"});
         (200, vec![], body.to_string().into_bytes())
@@ -345,6 +366,7 @@ pub fn run() -> usize {
         user_lrc: d.join("user-lrc"),
         lrclib: api.to_string(),
         ovh,
+        genius: None,
     };
     let (l, msg) = find_lyrics_at(&track("Known"), false, &look(&cache, &api, None));
     t.check("lrclib lyrics found and cleaned", lines_safe(&l) && msg.is_empty() && l.as_ref().unwrap().lines.len() == 3);
@@ -378,6 +400,51 @@ pub fn run() -> usize {
     let (l10, _) = find_lyrics_at(&track("Known"), false, &look(&cache, &api, None));
     t.check("lyrics you synced yourself win over lrclib", l10.is_some_and(|l| l.source == "your sync"));
     t.check("track keys are stable", track_key(&track("Known")) == track_key(&track("Known")) && track_key(&track("Known")).len() == 20);
+
+    println!("genius");
+    let g = crate::genius::extract(GENIUS_PAGE).unwrap_or_default();
+    t.check(
+        "page read: only lyrics, no header, scripts, comments or [labels]",
+        g == "Hello & welcome\nto the show\n\nSing it 'loud' <3 😀\nevil \u{1b}]0;pwned\u{7} line\nSecond part",
+    );
+    let lyr = Lyrics::parse(&g, "genius", None);
+    t.check("control codes from a page are cleaned before showing", lines_safe(&lyr));
+    let deep = format!("<div data-lyrics-container=\"true\">{}x", "<span>".repeat(100000));
+    let t0 = Instant::now();
+    t.check("absurd nesting refused quickly", crate::genius::extract(&deep).is_none() && t0.elapsed() < Duration::from_secs(1));
+    let many_scripts = format!("{}<div data-lyrics-container=\"true\">ok</div>", "<script>x</script>".repeat(50000));
+    let t0 = Instant::now();
+    t.check("a page full of scripts reads in linear time", crate::genius::extract(&many_scripts).as_deref() == Some("ok") && t0.elapsed() < Duration::from_secs(1));
+    t.check("pages without lyrics give nothing", ["", "<div>", "<<<>>>", "&#99999999;", "<div data-lyrics-container=\"true\">"].iter().all(|x| crate::genius::extract(x).is_none()));
+    let m = |a: &str, ti: &str, ha: &str, ht: &str| crate::genius::matches(&Track { artist: a.into(), title: ti.into(), ..Default::default() }, ha, ht);
+    t.check(
+        "search hits must be the same song",
+        m("Avril Lavigne", "Sk8er Boi", "Avril Lavigne", "Sk8er Boi")
+            && m("The Weeknd", "Blinding Lights (Official Video)", "The Weeknd", "Blinding Lights")
+            && m("A, B", "Song", "B", "Song")
+            && !m("Avril Lavigne", "Sk8er Boi", "Genius Deutsche Übersetzungen", "Avril Lavigne - Sk8er Boi (Deutsche Übersetzung)")
+            && !m("Band", "Song", "Other Band", "Song")
+            && !m("Band", "Song", "Band", "Another Song"),
+    );
+    let gl = crate::sources::Lookup {
+        cache: d.join("c6"),
+        user_lrc: d.join("none"),
+        lrclib: api.clone(),
+        ovh: Some(format!("{base}/ovh")),
+        genius: Some((format!("{base}/genius"), format!("{base}/"))),
+    };
+    let (l, _) = find_lyrics_at(&track("OnlyGenius"), false, &gl);
+    t.check(
+        "Genius used when lrclib has nothing; off-site and translation hits skipped",
+        l.as_ref().is_some_and(|l| l.source == "genius" && !l.synced && l.lines[0].text.iter().collect::<String>() == "Hello & welcome") && lines_safe(&l),
+    );
+    let (l, _) = find_lyrics_at(&track("OnlyOvh"), false, &gl);
+    t.check("Genius has nothing: lyrics.ovh still asked", l.is_some_and(|l| l.source == "lyrics.ovh"));
+    // "not found" from before Genius was on: Genius is still asked now
+    let old_cache = d.join("c7");
+    let (none, _) = find_lyrics_at(&track("OnlyGenius"), false, &look(&old_cache, &api, None));
+    let (l, _) = find_lyrics_at(&track("OnlyGenius"), false, &crate::sources::Lookup { cache: old_cache.clone(), ..gl });
+    t.check("a newly switched-on source is asked despite an old 'not found'", none.is_none() && l.is_some_and(|l| l.source == "genius"));
 
     println!("terminal output");
     let mut fds = [0; 2];
@@ -464,7 +531,7 @@ pub fn run() -> usize {
     t.check("written as LRC", lrc.contains("[00:01.50]one\n[00:04.25]two [x]\n[01:05.50]three\n") && lrc.starts_with("[ti:Known]\n[ar:Band]\n"));
     t.check("saved where lookups find it, read back synced", sy.save() && {
         let (l, _) = find_lyrics_at(&track("Known"), false, &crate::sources::Lookup {
-            cache: d.join("c5"), user_lrc: crate::sources::user_lrc_dir(), lrclib: "http://127.0.0.1:1".into(), ovh: None });
+            cache: d.join("c5"), user_lrc: crate::sources::user_lrc_dir(), lrclib: "http://127.0.0.1:1".into(), ovh: None, genius: None });
         l.is_some_and(|l| l.synced && l.source == "your sync" && l.lines.len() == 3)
     });
     t.check("nothing to time = no sync mode", crate::sync::Sync::new(&Lyrics::instrumental("x"), &track("Known")).is_none()
@@ -490,6 +557,58 @@ pub fn run() -> usize {
     let j = crate::line::format("a \"quoted\" line", Some(&track("Known")), Some(true), true);
     let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_default();
     t.check("--json is valid JSON with text/tooltip/class", v["text"] == "a \"quoted\" line" && v["tooltip"] == "Band - Known" && v["class"] == "synced" && !j.contains('\n'));
+
+    println!("player clock");
+    {
+        use crate::player::PlayerWatch;
+        let tr = Some(track("Known"));
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        // a player whose reports wobble +-0.4 s around the true time
+        let mut w = PlayerWatch::detached();
+        let mut rng: u64 = 0x2545F4914F6CDD1D;
+        let mut noise = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % 1000) as f64 / 1000.0 * 0.8 - 0.4
+        };
+        let (mut last, mut backwards, mut worst) = (f64::MIN, 0, 0.0f64);
+        for k in 0..400 {
+            let t = k as f64 * 0.3;
+            w.feed(tr.clone(), true, Some(t + noise()), at(t));
+            for j in 0..12 {
+                let tt = t + j as f64 * 0.025;
+                let p = w.position_at_for_test(at(tt));
+                if p < last {
+                    backwards += 1;
+                }
+                last = p;
+                if k > 20 {
+                    worst = worst.max((p - tt).abs());
+                }
+            }
+        }
+        t.check(&format!("wobbly reports: never steps back, stays within {:.2} s of the truth", worst), backwards == 0 && worst < 0.3);
+        // a real seek back, a pause and a new song all jump at once
+        let mut w = PlayerWatch::detached();
+        for k in 0..20 {
+            w.feed(tr.clone(), true, Some(30.0 + k as f64 * 0.3), at(k as f64 * 0.3));
+        }
+        w.feed(tr.clone(), true, Some(10.0), at(6.0));
+        let seek_back = (w.position_at_for_test(at(6.0)) - 10.0).abs() < 0.01;
+        w.feed(tr.clone(), true, Some(40.0), at(6.3));
+        let seek_fwd = (w.position_at_for_test(at(6.3)) - 40.0).abs() < 0.01;
+        w.feed(tr.clone(), false, Some(39.0), at(6.6));
+        let paused = (w.position_at_for_test(at(9.0)) - 39.0).abs() < 0.01;
+        let mut other = track("Other");
+        other.length = 100.0;
+        w.feed(Some(other.clone()), true, Some(0.5), at(9.3));
+        let new_song = (w.position_at_for_test(at(9.3)) - 0.5).abs() < 0.01;
+        w.feed(Some(track("Third")), true, None, at(9.6));
+        let no_pos = w.position_at_for_test(at(9.6)).abs() < 0.01;
+        t.check("seeks (both ways), pause, new song and position-less players jump at once", seek_back && seek_fwd && paused && new_song && no_pos);
+    }
 
     println!("keys");
     let k = |s: &str| crate::term::parse_keys(s);

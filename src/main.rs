@@ -3,6 +3,7 @@
 mod app;
 mod big;
 mod cava;
+mod genius;
 mod line;
 mod lrc;
 mod octants;

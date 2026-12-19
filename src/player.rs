@@ -96,6 +96,7 @@ struct Snapshot {
     track: Option<Track>,
     playing: bool,
     position: Option<f64>,
+    rate: Option<f64>,
     at: Option<Instant>,
     no_bus: bool,
 }
@@ -212,6 +213,12 @@ impl Poller {
             .ok()
             .and_then(|v| value_num(&v))
             .map(|us| us.max(0.0) / 1e6);
+        // playback speed (1.0 unless the player is set faster or slower)
+        snap.rate = p
+            .get_property::<OwnedValue>("Rate")
+            .ok()
+            .and_then(|v| value_num(&v))
+            .filter(|r| (0.1..=4.0).contains(r));
         snap.at = Some(Instant::now());
         snap
     }
@@ -294,7 +301,19 @@ pub struct PlayerWatch {
     rate: f64,
     pos: f64,
     pos_at: Instant,
+    /// the last position handed out; while a song plays on, the shown
+    /// position never goes below it (see `poll`)
+    floor: std::cell::Cell<f64>,
 }
+
+/// A report this far from our clock is a real seek and is jumped to at once.
+/// Anything closer is the player's own wobble (positions taken from a
+/// changing audio-output latency, stale values, coarse updates) and is
+/// averaged in gently instead: jumping to each report made the lyrics flip
+/// back and forth between two lines.
+const SEEK_JUMP: f64 = 1.5;
+/// How much of a small disagreement is taken in per report (~every 0.3 s).
+const SLEW: f64 = 0.15;
 
 impl PlayerWatch {
     pub fn new(prefer: Option<String>) -> PlayerWatch {
@@ -316,7 +335,46 @@ impl PlayerWatch {
             rate: 1.0,
             pos: 0.0,
             pos_at: Instant::now(),
+            floor: std::cell::Cell::new(f64::NEG_INFINITY),
         }
+    }
+
+    /// A watcher not connected to anything; `feed` drives it (selftest).
+    pub fn detached() -> PlayerWatch {
+        let (tx, _rx) = channel();
+        PlayerWatch {
+            shared: Arc::new(Mutex::new(Snapshot::default())),
+            tx,
+            seen: 0,
+            name: None,
+            track: None,
+            playing: false,
+            no_bus: false,
+            rate: 1.0,
+            pos: 0.0,
+            pos_at: Instant::now(),
+            floor: std::cell::Cell::new(f64::NEG_INFINITY),
+        }
+    }
+
+    /// Hands the watcher one player report, as the poller would (selftest).
+    pub fn feed(&mut self, track: Option<Track>, playing: bool, position: Option<f64>, at: Instant) {
+        if let Ok(mut s) = self.shared.lock() {
+            let seq = s.seq + 1;
+            *s = Snapshot { seq, name: Some("test".into()), track, playing, position, rate: None, at: Some(at), no_bus: false };
+        }
+        self.poll();
+    }
+
+    /// The position at a given moment (selftest; `position` uses now).
+    pub fn position_at_for_test(&self, t: Instant) -> f64 {
+        let p = self.position_at(t);
+        if !self.playing {
+            return p;
+        }
+        let p = p.max(self.floor.get());
+        self.floor.set(p);
+        p
     }
 
     /// Takes in the newest snapshot, if there is one.
@@ -330,21 +388,33 @@ impl PlayerWatch {
         let changed = snap.name != self.name || snap.track.as_ref().map(Track::id) != self.track.as_ref().map(Track::id);
         self.name = snap.name;
         self.track = snap.track;
+        let Some(at) = snap.at else { return };
+        // our clock at the report's moment, still with the old play state
+        let guess = self.position_at(at);
+        let was_playing = self.playing;
         self.playing = snap.playing;
-        let (Some(real), Some(at)) = (snap.position, snap.at) else {
+        self.rate = snap.rate.unwrap_or(1.0);
+        let Some(real) = snap.position else {
             if changed {
                 // a player that doesn't report its position: start the new
                 // song at zero, not at the old song's time
-                self.pos = 0.0;
-                self.pos_at = snap.at.unwrap_or_else(Instant::now);
+                self.jump(0.0, at);
             }
             return;
         };
-        let guess = self.position_at(at);
-        // Snap on seeks/pauses; otherwise ease toward the reported value so
-        // the lyrics don't jitter with the player's coarse updates.
-        self.pos = if !self.playing || (real - guess).abs() > 0.35 { real } else { guess + (real - guess) * 0.3 };
+        let err = real - guess;
+        if changed || !was_playing || !self.playing || err.abs() > SEEK_JUMP {
+            self.jump(real, at); // new song, pause/resume or a seek
+        } else {
+            self.pos = guess + err * SLEW;
+            self.pos_at = at;
+        }
+    }
+
+    fn jump(&mut self, pos: f64, at: Instant) {
+        self.pos = pos;
         self.pos_at = at;
+        self.floor.set(f64::NEG_INFINITY);
     }
 
     fn position_at(&self, t: Instant) -> f64 {
@@ -356,7 +426,15 @@ impl PlayerWatch {
     }
 
     pub fn position(&self) -> f64 {
-        self.position_at(Instant::now())
+        let p = self.position_at(Instant::now());
+        if !self.playing {
+            return p;
+        }
+        // while it plays on, never step back: a small correction backwards
+        // just holds still for a moment instead of re-showing the last line
+        let p = p.max(self.floor.get());
+        self.floor.set(p);
+        p
     }
 
     pub fn has_player(&self) -> bool {
