@@ -17,6 +17,8 @@ pub enum Colors {
     Wal,
     Terminal,
     Builtin,
+    /// made from the wallpaper by matugen (the m key)
+    Matugen,
 }
 
 impl Colors {
@@ -27,6 +29,7 @@ impl Colors {
             "wal" | "pywal" => Colors::Wal,
             "terminal" => Colors::Terminal,
             "builtin" => Colors::Builtin,
+            "matugen" | "wallpaper" => Colors::Matugen,
             _ => return None,
         })
     }
@@ -38,6 +41,7 @@ impl Colors {
             Colors::Wal => "wal",
             Colors::Terminal => "terminal",
             Colors::Builtin => "builtin",
+            Colors::Matugen => "matugen",
         }
     }
 }
@@ -53,6 +57,8 @@ pub struct Settings {
     /// ask Genius (plain lyrics) when lrclib has nothing
     pub genius: bool,
     pub colors: Colors,
+    /// the wallpaper for matugen, when it can't be found on its own
+    pub wallpaper: Option<String>,
     pub path: PathBuf,
 }
 
@@ -72,6 +78,7 @@ impl Default for Settings {
             extra_sources: true,
             genius: true,
             colors: Colors::Auto,
+            wallpaper: None,
             path: config_dir().join("settings.json"),
         }
     }
@@ -104,6 +111,7 @@ impl Settings {
         if let Some(c) = m.get("colors").and_then(Value::as_str).and_then(Colors::parse) {
             s.colors = c;
         }
+        s.wallpaper = m.get("wallpaper").and_then(Value::as_str).filter(|w| !w.trim().is_empty() && w.len() <= 4096).map(str::to_string);
         s
     }
 
@@ -117,6 +125,7 @@ impl Settings {
                 "extra_sources": self.extra_sources,
                 "genius": self.genius,
                 "colors": self.colors.name(),
+                "wallpaper": self.wallpaper,
             }),
         );
     }

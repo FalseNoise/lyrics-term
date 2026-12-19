@@ -197,6 +197,12 @@ pub struct App {
     pub settings: Settings,
     /// the palette should come from the terminal, asked once it's set up
     want_term_colors: bool,
+    /// follows the wallpaper while its colours are on (m)
+    matugen: Option<crate::matugen::Watch>,
+    /// whether matugen has given colours yet (a first failure turns m off)
+    matugen_got: bool,
+    /// what m goes back to
+    colors_before: Option<(Colors, Palette)>,
     pub sync: Option<crate::sync::Sync>,
     publish_rx: Option<Receiver<Result<(), String>>>,
     publish_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -266,26 +272,37 @@ pub fn load_offsets(path: &std::path::Path) -> HashMap<String, f64> {
     out
 }
 
+/// The palette a colours setting starts with, and whether the terminal
+/// should be asked for its colours. Wallpaper colours start from the auto
+/// look (without asking the terminal) until matugen has answered.
+pub fn palette_for(c: Colors) -> (Palette, bool) {
+    let dms = crate::palette::palette_file();
+    let wal = crate::palette::wal_file();
+    match c {
+        Colors::Dms => (Palette::load(dms), false),
+        Colors::Wal => (Palette::load_wal(wal), false),
+        Colors::Builtin => (Palette::builtin(), false),
+        Colors::Terminal => (Palette::builtin(), true),
+        Colors::Auto | Colors::Matugen if dms.is_file() => (Palette::load(dms), false),
+        Colors::Auto | Colors::Matugen if wal.is_file() => (Palette::load_wal(wal), false),
+        Colors::Auto => (Palette::builtin(), true),
+        Colors::Matugen => (Palette::builtin(), false),
+    }
+}
+
 impl App {
     pub fn new(source: Source) -> App {
         let (tx, rx) = channel();
         let big = BigText::load();
         let settings = Settings::load();
-        let dms = crate::palette::palette_file();
-        let wal = crate::palette::wal_file();
-        let (pal, want_term_colors) = match settings.colors {
-            Colors::Dms => (Palette::load(dms), false),
-            Colors::Wal => (Palette::load_wal(wal), false),
-            Colors::Builtin => (Palette::builtin(), false),
-            Colors::Terminal => (Palette::builtin(), true),
-            Colors::Auto if dms.is_file() => (Palette::load(dms), false),
-            Colors::Auto if wal.is_file() => (Palette::load_wal(wal), false),
-            Colors::Auto => (Palette::builtin(), true),
-        };
+        let (pal, want_term_colors) = palette_for(settings.colors);
         let big_wanted = settings.big.unwrap_or_else(crate::settings::terminal_draws_octants);
         let mut app = App {
             pal,
             want_term_colors,
+            matugen: None,
+            matugen_got: false,
+            colors_before: None,
             sync: None,
             publish_rx: None,
             publish_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -396,6 +413,61 @@ impl App {
             ""
         };
         self.show_toast(&format!("sync {sign}{:.1}s{hint}", self.offset));
+    }
+
+    fn start_matugen(&mut self) {
+        self.matugen_got = false;
+        if !self.no_fetch {
+            self.matugen = Some(crate::matugen::Watch::start(self.settings.wallpaper.clone()));
+        }
+    }
+
+    /// m: wallpaper colours on or off (remembered).
+    pub fn toggle_matugen(&mut self) {
+        if self.settings.colors == Colors::Matugen {
+            self.matugen_off();
+            self.show_toast("wallpaper colours off");
+        } else {
+            self.colors_before = Some((self.settings.colors, self.pal.clone()));
+            self.settings.colors = Colors::Matugen;
+            self.save_settings();
+            self.start_matugen();
+            self.show_toast("reading your wallpaper…");
+        }
+    }
+
+    fn matugen_off(&mut self) {
+        self.matugen = None;
+        let (c, pal) = self.colors_before.take().unwrap_or_else(|| (Colors::Auto, palette_for(Colors::Auto).0));
+        self.settings.colors = c;
+        self.pal = pal;
+        self.save_settings();
+    }
+
+    fn take_matugen(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(w) = &self.matugen {
+            while let Ok(m) = w.rx.try_recv() {
+                msgs.push(m);
+            }
+        }
+        for m in msgs {
+            match m {
+                crate::matugen::Msg::Colors(c) => {
+                    self.pal = Palette::from_material(&|n| c.get(n).copied());
+                    if !self.matugen_got {
+                        self.show_toast("colours from your wallpaper");
+                    }
+                    self.matugen_got = true;
+                }
+                crate::matugen::Msg::Failed(e) if !self.matugen_got => {
+                    // never worked: go back to the colours from before
+                    self.matugen_off();
+                    self.show_toast(&e);
+                }
+                crate::matugen::Msg::Failed(e) => self.show_toast(&e), // keep the last good colours
+            }
+        }
     }
 
     fn save_settings(&self) {
@@ -583,6 +655,7 @@ impl App {
                     self.show_toast(m);
                 }
             }
+            "m" | "M" => self.toggle_matugen(),
             "c" | "C" => {
                 if !self.cava.running() {
                     self.show_toast("visualizer needs cava");
@@ -620,6 +693,7 @@ impl App {
             }
         }
         self.pal.refresh();
+        self.take_matugen();
         self.take_results();
         if let Some(rx) = &self.publish_rx {
             if let Ok(r) = rx.try_recv() {
@@ -1309,6 +1383,9 @@ impl App {
         };
         if self.want_term_colors {
             self.pal = Palette::from_terminal(crate::term::query_colors());
+        }
+        if self.settings.colors == Colors::Matugen {
+            self.start_matugen();
         }
         if let Source::Live(w) = &mut self.source {
             w.wait_first(Duration::from_secs(1));

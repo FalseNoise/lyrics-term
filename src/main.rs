@@ -6,6 +6,7 @@ mod cava;
 mod genius;
 mod line;
 mod lrc;
+mod matugen;
 mod octants;
 mod palette;
 mod player;
@@ -28,6 +29,7 @@ Colors follow the DankMaterialShell / matugen palette and update with it.
 Keys:  q quit   space play/pause   ←/→ seek 5s   +/- (or ↑/↓) nudge sync 0.1s
        0 reset sync   r refetch lyrics   h hide/show header and progress bar
        p toggle big bouncy lyrics   c toggle the cava visualizer
+       m colours from your wallpaper (matugen) on/off
        s sync mode: tap space as each line starts to time lyrics yourself
          (saved for you; u u shares them on lrclib.net)
 

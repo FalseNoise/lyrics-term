@@ -48,9 +48,10 @@ lyrics never checks for updates on its own; it only updates when you run that. R
 | `h` | hide / show the header and progress bar |
 | `p` | big bouncy lyrics on / off |
 | `c` | visualizer on / off |
+| `m` | colours from your wallpaper (matugen) on / off |
 | `s` | sync mode (see below) |
 
-`h`, `p` and `c` are remembered for next time.
+`h`, `p`, `c` and `m` are remembered for next time.
 
 Pick a player when several are open: `lyrics -p spotify` (the player's MPRIS name, as in `playerctl -l`; a prefix is enough).
 
@@ -88,7 +89,8 @@ Waybar example:
 }
 ```
 
-- `colors`: `auto` (DankMaterialShell, then pywal, then your terminal's colours), `dms`, `wal`, `terminal` or `builtin`
+- `colors`: `auto` (DankMaterialShell, then pywal, then your terminal's colours), `dms`, `wal`, `terminal`, `builtin` or `matugen`
+- `matugen` (the `m` key) makes the colours from your wallpaper with [matugen](https://github.com/InioX/matugen), which needs to be installed. The wallpaper is found through DankMaterialShell, swww/awww, hyprpaper, pywal or GNOME, and the colours follow it when it changes. matugen only runs as a dry run with an empty config, so your own matugen templates never run. If your wallpaper isn't found, set `"wallpaper": "~/path/to/image.png"` (or a colour like `"#336699"`).
 - `big`: leave it out to decide by terminal. It starts on in foot, kitty, ghostty and WezTerm, which draw the octant characters it's made of; elsewhere press `p` to try it
 - `genius` / `extra_sources`: ask Genius / lyrics.ovh for plain lyrics when lrclib has nothing (Genius is read from its song pages, so if Genius changes them it may stop finding things until lyrics-term is updated)
 

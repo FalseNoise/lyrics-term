@@ -506,6 +506,86 @@ pub fn run() -> usize {
     let junk = format!("\x1b]11;rgb:{}\x07\x1b]10;rgb:1/2\x07\x1b]4;6;rgb:11111/0/0\x07", "f/".repeat(5000));
     t.check("oversized or malformed colour replies ignored", crate::term::parse_color_replies(&junk) == Default::default());
 
+    println!("wallpaper colours (matugen)");
+    {
+        use crate::matugen::{find_wallpaper, generate, parse_output, parse_wallpaper, run_capped, Wallpaper};
+        use std::os::unix::fs::PermissionsExt;
+        let v4 = serde_json::json!({"colors": {
+            "background": {"dark": {"color": "#111318"}, "light": {"color": "#f9f9ff"}},
+            "on_surface": {"dark": {"color": "#e2e2e9"}, "light": {"color": "#191c20"}},
+            "primary": {"dark": {"color": "#aac7ff"}, "light": {"color": "#415f91"}},
+            "tertiary": {"dark": {"color": "not a colour"}}}});
+        let v2 = serde_json::json!({"colors": {"dark": {"background": "#000000", "on_surface": "#ffffff", "primary": "#ff0000"}}});
+        let m4 = parse_output(&v4, "dark");
+        let pal = m4.as_ref().map(|m| Palette::from_material(&|n| m.get(n).copied()));
+        t.check(
+            "matugen output read (new and old layouts, light/dark), broken colours fall back",
+            pal.as_ref().is_some_and(|p| p.bg == (17.0, 19.0, 24.0) && p.primary == (170.0, 199.0, 255.0) && p.tertiary == fallback.tertiary)
+                && parse_output(&v4, "light").is_some_and(|m| m["background"] == (249.0, 249.0, 255.0))
+                && parse_output(&v2, "dark").is_some_and(|m| m["primary"] == (255.0, 0.0, 0.0)),
+        );
+        t.check(
+            "matugen junk gives nothing",
+            [serde_json::json!({}), serde_json::json!({"colors": 3}), serde_json::json!({"colors": {"primary": {"dark": "#fff"}}})]
+                .iter()
+                .all(|v| parse_output(v, "dark").is_none()),
+        );
+        let img = d.join("my wall.png");
+        std::fs::write(&img, b"\x89PNG fake").unwrap();
+        let url = format!("file://{}", img.display()).replace(' ', "%20");
+        t.check(
+            "wallpaper paths: plain, quoted, file:// (%20), colours; junk refused",
+            parse_wallpaper(&img.display().to_string()) == Some(Wallpaper::Image(img.clone()))
+                && parse_wallpaper(&format!("'{url}'\n")) == Some(Wallpaper::Image(img.clone()))
+                && parse_wallpaper("#336699") == Some(Wallpaper::Color((51.0, 102.0, 153.0)))
+                && ["", "relative.png", "/no/such/file.png", "#zzz", "file:///bad%zz", "/tmp\n/x"].iter().all(|x| parse_wallpaper(x).is_none())
+                && parse_wallpaper(&d.display().to_string()).is_none(),
+        );
+        let session = d.join("session.json");
+        std::fs::write(&session, serde_json::json!({"wallpaperPath": img, "isLightMode": true}).to_string()).unwrap();
+        t.check(
+            "wallpaper found from DankMaterialShell; the setting wins; light mode followed",
+            find_wallpaper(None, &session) == Ok(Wallpaper::Image(img.clone()))
+                && find_wallpaper(Some("#102030"), &session) == Ok(Wallpaper::Color((16.0, 32.0, 48.0)))
+                && find_wallpaper(Some("/nope.png"), &session).is_err()
+                && crate::matugen::mode_from_session(&session) == "light"
+                && crate::matugen::mode_from_session(&d.join("none.json")) == "dark",
+        );
+        // a fake matugen: answers only a dry run with our config and the colour index
+        let bin = d.join("fake-matugen");
+        let cfg = d.join("empty.toml");
+        std::fs::write(&cfg, "[config]\n\n[templates]\n").unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *--dry-run*-c\\ {cfg}*--source-color-index\\ 0*) ;; *) exit 3;; esac\nprintf '%s' '{}'\n",
+            v4.to_string().replace('\'', ""),
+            cfg = cfg.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let got = generate(&bin, &Wallpaper::Image(img.clone()), "dark", &cfg);
+        t.check("matugen run as a dry run with our empty config only", got.as_ref().is_ok_and(|m| m["primary"] == (170.0, 199.0, 255.0)));
+        std::fs::write(&bin, "#!/bin/sh\necho '{not json'\n").unwrap();
+        t.check("matugen errors reported, not crashed on", generate(&bin, &Wallpaper::Image(img.clone()), "dark", &cfg).is_err());
+        let t0 = Instant::now();
+        let hung = run_capped(std::process::Command::new("sleep").arg("30"), Duration::from_millis(300), 1000);
+        let flood = run_capped(&mut std::process::Command::new("yes"), Duration::from_secs(5), 1 << 20);
+        t.check("a hanging or flooding matugen is cut off", hung.is_none() && flood.is_none() && t0.elapsed() < Duration::from_secs(3));
+        let mut app = App::new(Source::Fixed { track: None, playing: true, pos: 0.0 });
+        app.no_fetch = true;
+        app.settings.colors = crate::settings::Colors::Dms;
+        let before = app.pal.bg;
+        app.on_key("m");
+        let on = app.settings.colors == crate::settings::Colors::Matugen;
+        app.on_key("m");
+        t.check("m turns wallpaper colours on, and off back to the colours before", on && app.settings.colors == crate::settings::Colors::Dms && app.pal.bg == before);
+        let mut st = crate::settings::Settings::load_from(d.join("s2.json"));
+        st.colors = crate::settings::Colors::Matugen;
+        st.wallpaper = Some("~/w.png".into());
+        st.save();
+        let back = crate::settings::Settings::load_from(d.join("s2.json"));
+        t.check("wallpaper colours and the wallpaper setting are remembered", back.colors == crate::settings::Colors::Matugen && back.wallpaper.as_deref() == Some("~/w.png"));
+    }
+
     println!("updates");
     use crate::update::{parse_version, replace_binary, verified_sum};
     t.check(

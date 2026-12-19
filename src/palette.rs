@@ -160,6 +160,26 @@ impl Palette {
         )
     }
 
+    /// Material colours by name (matugen); missing ones fall back.
+    pub fn from_material(get: &dyn Fn(&str) -> Option<Rgb>) -> Palette {
+        let col = |name: &str| get(name).unwrap_or_else(|| fallback(name));
+        let text = col("on_surface");
+        Palette {
+            file: PathBuf::new(),
+            kind: Kind::Fixed,
+            mtime: None,
+            bg: col("background"),
+            primary: col("primary"),
+            tertiary: col("tertiary"),
+            secondary: col("secondary"),
+            text,
+            subtext: col("on_surface_variant"),
+            outline: col("outline"),
+            faint: col("outline_variant"),
+            white: mix(text, (255.0, 255.0, 255.0), 0.6),
+        }
+    }
+
     pub fn from_terminal(t: TermColors) -> Palette {
         from_base(
             PathBuf::new(),
