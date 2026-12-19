@@ -46,6 +46,16 @@ Pick a player when several are open: `lyrics -p spotify` (names as in `playerctl
 - What's needed: Python 3, PyGObject and playerctl. Optional: numpy + pillow (big lyrics), cava (visualizer), ffmpeg (lyrics stored in the file's tags), the Inter font (the big line's font).
 - Other distros: install the packages above yourself, then run the installer with `LYRICS_NO_DEPS=1`.
 
+## Safety
+
+Lyrics on lrclib are user-submitted and any app can set its own track title, so lyrics-term treats both as untrusted:
+
+- Terminal control codes are removed from lyrics and track info, so they can't change your terminal's title, write to your clipboard or mess up the screen
+- Downloads, lyric files and lines are size-capped, and only `https` is followed
+- A broken cache, palette or player can't crash it, and cache files are written atomically
+
+Check it on your machine with `lyrics --selftest` (offline, about a second).
+
 ## Uninstall
 
 ```sh

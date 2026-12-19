@@ -12,6 +12,7 @@ Keys:  q quit   space play/pause   ←/→ seek 5s   +/- (or ↑/↓) nudge sync
        p toggle big bouncy lyrics   c toggle the cava visualizer
 
 Usage: lyrics [-p PLAYER]   (PLAYER as listed by `playerctl -l`, prefix ok)
+       lyrics --selftest   (offline checks, no player or network needed)
 """
 
 import bisect
@@ -23,6 +24,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -42,8 +44,108 @@ from gi.repository import GLib, Playerctl  # noqa: E402
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "lyrics-term")
 OFFSETS_FILE = os.path.join(CACHE_DIR, "offsets.json")
 PALETTE_FILE = os.path.expanduser("~/.cache/DankMaterialShell/dms-colors.json")
-USER_AGENT = "lyrics-term/1.0 (terminal lyrics viewer)"
+USER_AGENT = "lyrics-term/1.1 (terminal lyrics viewer)"
 NEGATIVE_CACHE_SECS = 24 * 3600  # retry "not found" once a day
+
+# Hardening limits: lyrics and track names come from other programs and from
+# lrclib (user-submitted), so everything outside is size-capped and cleaned.
+MAX_HTTP_BYTES = 2 * 1024 * 1024    # one lrclib answer
+MAX_LYRICS_BYTES = 512 * 1024       # one .lrc / tag / lrclib lyrics text
+MAX_LINES = 3000                    # timed + plain lines kept from one song
+MAX_LINE_CHARS = 400                # characters kept from one lyric line
+MAX_META_CHARS = 300                # title / artist / album / url
+MAX_CACHE_FILES = 4000              # cached lrclib answers before the oldest go
+MAX_SYNC_OFFSET = 600.0             # seconds a stored sync nudge may be
+
+
+# Whole escape sequences (CSI, OSC, DCS/SOS/PM/APC strings, two-byte ESC x,
+# and their 8-bit C1 forms), removed before single control characters so no
+# "[31m"-style leftovers show up as text.
+ANSI_SEQ = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?"
+    r"|(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])[^\x07\x1b\x9c]{0,4096}(?:\x07|\x1b\\|\x9c)?"
+    r"|\x1b[ -~]?")
+
+
+def clean_text(s, limit=MAX_LINE_CHARS):
+    """Text that is safe to print: no escape sequences or other control and
+    format characters (C0/C1, DEL, bidi overrides, zero-width marks), line and
+    paragraph separators become spaces, and it's cut to limit characters.
+    Stops lyrics or a track title from driving the terminal (titles, clipboard
+    via OSC 52, ...) or breaking the layout."""
+    if s is None:
+        return ""
+    if not isinstance(s, str):
+        s = str(s)
+    out = []
+    for ch in ANSI_SEQ.sub("", s[:limit * 4]):
+        cat = unicodedata.category(ch)
+        if ch == "\t" or cat in ("Zl", "Zp"):
+            out.append(" ")
+        elif cat in ("Cc", "Cf", "Cs"):
+            continue
+        else:
+            out.append(ch)
+        if len(out) >= limit:
+            break
+    return "".join(out)
+
+
+def finite(x, default=0.0, lo=None, hi=None):
+    """x as a float when it is a real, finite number (bools aren't), else default."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return default
+    x = float(x)
+    if not math.isfinite(x):
+        return default
+    if lo is not None and x < lo:
+        x = lo
+    if hi is not None and x > hi:
+        x = hi
+    return x
+
+
+def write_json_atomic(path, data):
+    """Writes data next to path and renames it over, so a crash or a second
+    lyrics window never leaves half a file behind."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def read_capped(path, limit=MAX_LYRICS_BYTES):
+    """A regular file's text, at most limit bytes. FIFOs, devices and
+    directories are refused, so a ".lrc" that is really a pipe can't hang us."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(limit)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data.decode("utf-8", errors="replace")
 
 FPS = 40
 BIG_ROWS = 4        # terminal rows per row of big text for the sung line
@@ -62,8 +164,14 @@ POLL_SECS = 0.3  # how often to ask the player for its real position
 
 # --- colors ------------------------------------------------------------------
 
-def hex_rgb(h):
-    h = h.lstrip("#")
+HEX_COLOR = re.compile(r"#?([0-9a-fA-F]{6})")
+
+
+def hex_rgb(h, default=(200, 200, 200)):
+    m = HEX_COLOR.fullmatch(h.strip()) if isinstance(h, str) else None
+    if not m:
+        return default
+    h = m.group(1)
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
@@ -106,22 +214,29 @@ class Palette:
         self.load()
 
     def load(self):
-        colors = dict(self.FALLBACK)
         try:
             self.mtime = os.path.getmtime(PALETTE_FILE)
-            with open(PALETTE_FILE) as f:
-                data = json.load(f)
-            colors.update(data["colors"][data.get("mode", "dark")])
-        except (OSError, ValueError, KeyError):
-            pass
-        self.bg = hex_rgb(colors["background"])
-        self.primary = hex_rgb(colors["primary"])
-        self.tertiary = hex_rgb(colors["tertiary"])
-        self.secondary = hex_rgb(colors["secondary"])
-        self.text = hex_rgb(colors["on_surface"])
-        self.subtext = hex_rgb(colors["on_surface_variant"])
-        self.outline = hex_rgb(colors["outline"])
-        self.faint = hex_rgb(colors["outline_variant"])
+        except OSError:
+            self.mtime = None
+        data = read_json(PALETTE_FILE) if self.mtime is not None else None
+        theme = {}
+        if isinstance(data, dict) and isinstance(data.get("colors"), dict):
+            mode = data.get("mode", "dark")
+            theme = data["colors"].get(mode if isinstance(mode, str) else "dark")
+            if not isinstance(theme, dict):
+                theme = {}
+
+        def col(name):  # a broken or missing value falls back on its own
+            return hex_rgb(theme.get(name), hex_rgb(self.FALLBACK[name]))
+
+        self.bg = col("background")
+        self.primary = col("primary")
+        self.tertiary = col("tertiary")
+        self.secondary = col("secondary")
+        self.text = col("on_surface")
+        self.subtext = col("on_surface_variant")
+        self.outline = col("outline")
+        self.faint = col("outline_variant")
         self.white = mix(self.text, (255, 255, 255), 0.6)
 
     def refresh(self):
@@ -193,9 +308,11 @@ def wrap(text, width):
 
 # --- lyrics model --------------------------------------------------------------
 
-TIME_TAG = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
-WORD_TAG = re.compile(r"<(\d+):(\d+(?:[.:]\d+)?)>")
-OFFSET_TAG = re.compile(r"\[offset:\s*([+-]?\d+)\]", re.I)
+# Digit runs are bounded: int() refuses strings over 4300 digits, and a
+# crafted "[999...9:00]" must not be able to crash the parser.
+TIME_TAG = re.compile(r"\[(\d{1,5}):(\d{1,2}(?:[.:]\d{1,6})?)\]")
+WORD_TAG = re.compile(r"<(\d{1,5}):(\d{1,2}(?:[.:]\d{1,6})?)>")
+OFFSET_TAG = re.compile(r"\[offset:\s*([+-]?\d{1,9})\]", re.I)
 
 
 def tag_secs(m, s):
@@ -274,6 +391,10 @@ class Lyrics:
 
     @classmethod
     def parse(cls, raw, source, duration=None):
+        if not isinstance(raw, str) or not raw:
+            return None
+        raw = raw[:MAX_LYRICS_BYTES]
+        duration = finite(duration, 0.0, 0.0, 24 * 3600.0) or None
         offset = 0.0
         m = OFFSET_TAG.search(raw)
         if m:
@@ -281,8 +402,12 @@ class Lyrics:
         timed = []
         plain = []
         for rawline in raw.splitlines():
-            rawline = rawline.strip("\ufeff\r")
-            stamps = TIME_TAG.findall(rawline)
+            if len(timed) + len(plain) >= MAX_LINES:
+                break
+            # cleaned before parsing: escapes and control characters never
+            # reach the screen, and tags still parse (they're plain ASCII)
+            rawline = clean_text(rawline, MAX_LINE_CHARS * 4)
+            stamps = TIME_TAG.findall(rawline)[:64]
             body = TIME_TAG.sub("", rawline)
             if stamps:
                 words = None
@@ -296,14 +421,25 @@ class Lyrics:
                         if words:
                             words[0] = (words[0][0], lead + words[0][1])
                     words = collapse_words(words) or None
+                    if words:  # cut overlong lines word by word
+                        kept, n = [], 0
+                        for wt, w in words:
+                            if n + len(w) > MAX_LINE_CHARS:
+                                if not kept:
+                                    kept.append((wt, w[:MAX_LINE_CHARS]))
+                                break
+                            kept.append((wt, w))
+                            n += len(w)
+                        words = kept
                     text = "".join(w for _, w in words) if words else ""
                 else:
-                    text = " ".join(body.split())
+                    text = " ".join(body.split())[:MAX_LINE_CHARS]
                 for mm, ss in stamps:
                     timed.append(Line(tag_secs(mm, ss) - offset, text, words))
             elif not re.match(r"^\[[a-z]+:.*\]$", rawline.strip(), re.I):
-                plain.append(" ".join(rawline.split()))
+                plain.append(" ".join(rawline.split())[:MAX_LINE_CHARS])
         if timed:
+            timed = timed[:MAX_LINES]
             timed.sort(key=lambda l: l.t)
             for i, line in enumerate(timed):
                 nxt = timed[i + 1].t if i + 1 < len(timed) else (duration or line.t + 8)
@@ -324,36 +460,60 @@ class Lyrics:
 # --- lyrics sources ----------------------------------------------------------
 
 def file_path_of(url):
-    if url and url.startswith("file://"):
-        return urllib.parse.unquote(urllib.parse.urlparse(url).path)
-    return None
+    """The local path of a file:// URL; None for anything else (streams,
+    spotify:track:..., remote hosts) or for paths that aren't absolute."""
+    if not isinstance(url, str) or not url.startswith("file://"):
+        return None
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+    if u.netloc not in ("", "localhost"):
+        return None
+    path = urllib.parse.unquote(u.path)
+    if not path.startswith("/") or "\0" in path:
+        return None
+    return path
 
 
 def from_sidecar(path):
     stem = os.path.splitext(path)[0]
     for cand in (stem + ".lrc", stem + ".LRC"):
-        try:
-            with open(cand, encoding="utf-8", errors="replace") as f:
-                return f.read()
-        except OSError:
-            pass
+        raw = read_capped(cand)
+        if raw:
+            return raw
     return None
 
 
 def from_tags(path):
+    if not shutil.which("ffprobe") or not os.path.isfile(path):
+        return None
     try:
+        # "file:" so ffprobe never reads the path as an option or a protocol
         out = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json",
-             "-show_entries", "format_tags:stream_tags", path],
-            capture_output=True, text=True, timeout=5).stdout
+             "-show_entries", "format_tags:stream_tags", "file:" + path],
+            capture_output=True, text=True, errors="replace", timeout=5,
+            stdin=subprocess.DEVNULL).stdout
+        if len(out) > 4 * MAX_LYRICS_BYTES:
+            return None
         data = json.loads(out or "{}")
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         return None
-    tags = dict(data.get("format", {}).get("tags", {}))
-    for s in data.get("streams", []):
-        tags.update(s.get("tags", {}))
+    if not isinstance(data, dict):
+        return None
+    tags = {}
+    fmt = data.get("format")
+    if isinstance(fmt, dict) and isinstance(fmt.get("tags"), dict):
+        tags.update(fmt["tags"])
+    streams = data.get("streams")
+    for st in streams if isinstance(streams, list) else []:
+        if isinstance(st, dict) and isinstance(st.get("tags"), dict):
+            tags.update(st["tags"])
     best = None
     for k, v in tags.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
         if "lyric" in k.lower() and v.strip():
             # Prefer timed lyrics when there are several tags.
             if best is None or (TIME_TAG.search(v) and not TIME_TAG.search(best)):
@@ -361,26 +521,61 @@ def from_tags(path):
     return best
 
 
-def http_json(url):
-    for attempt in range(4):
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows redirects only to https, so an answer can't bounce us to plain http."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise urllib.error.HTTPError(newurl, code, "refused non-https redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_HttpsOnlyRedirects)
+
+
+class TooBig(OSError):
+    pass
+
+
+def http_json(url, retries=4):
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                                   "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return json.loads(r.read().decode())
+            with _OPENER.open(req, timeout=10) as r:
+                body = r.read(MAX_HTTP_BYTES + 1)
+                if len(body) > MAX_HTTP_BYTES:
+                    raise TooBig("answer too big")
+                return json.loads(body.decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
             if e.code not in (429, 500, 502, 503, 504):
                 raise
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
             pass
-        time.sleep(1.5 * (attempt + 1))
+        if attempt + 1 < retries:
+            time.sleep(1.5 * (attempt + 1))
     raise OSError("lrclib unreachable")
 
 
 NOISE = re.compile(
     r"\s*[\(\[](official|lyric|audio|video|visuali[sz]er|hd|hq|4k|remaster|explicit|clean|mv|m/v)[^\)\]]*[\)\]]",
     re.I)
+
+
+def valid_result(r):
+    """An lrclib answer we can use: a dict whose fields have the right types
+    (anything else is dropped, so junk can't crash the scoring or parser)."""
+    if not isinstance(r, dict):
+        return None
+    out = {}
+    for k in ("syncedLyrics", "plainLyrics", "trackName", "artistName", "albumName"):
+        v = r.get(k)
+        out[k] = v[:MAX_LYRICS_BYTES] if isinstance(v, str) else None
+    out["duration"] = finite(r.get("duration"), 0.0, 0.0) or None
+    out["instrumental"] = r.get("instrumental") is True
+    return out
 
 
 def clean_title(t):
@@ -403,11 +598,12 @@ def from_lrclib(track):
     for p in tries:
         if dur:
             p = dict(p, duration=dur)
-        res = http_json(f"{base}/get?" + urllib.parse.urlencode(p))
-        if res and (res.get("syncedLyrics") or res.get("plainLyrics") or res.get("instrumental")):
+        res = valid_result(http_json(f"{base}/get?" + urllib.parse.urlencode(p)))
+        if res and (res["syncedLyrics"] or res["plainLyrics"] or res["instrumental"]):
             return res
     results = http_json(f"{base}/search?" + urllib.parse.urlencode(
-        {"track_name": ct, "artist_name": artist} if artist else {"q": ct})) or []
+        {"track_name": ct, "artist_name": artist} if artist else {"q": ct}))
+    results = [v for v in map(valid_result, results[:200] if isinstance(results, list) else []) if v]
 
     def score(r):
         s = 0.0
@@ -420,7 +616,7 @@ def from_lrclib(track):
             if diff > 10:
                 return -1
             s += 5 - diff / 2
-        if r.get("trackName", "").lower() == ct.lower():
+        if (r.get("trackName") or "").lower() == ct.lower():
             s += 3
         return s
 
@@ -450,36 +646,82 @@ def find_lyrics(track, refetch=False):
     if not track["title"]:
         return None, "nothing to search for"
 
-    os.makedirs(CACHE_DIR, exist_ok=True)
     cache = os.path.join(CACHE_DIR, track_key(track) + ".json")
     res = None
     if not refetch:
-        try:
-            with open(cache) as f:
-                res = json.load(f)
-            if res.get("_none") and time.time() - res.get("_at", 0) > NEGATIVE_CACHE_SECS:
+        cached = read_json(cache)
+        if isinstance(cached, dict) and cached.get("_none"):
+            res = cached
+            if time.time() - finite(cached.get("_at")) > NEGATIVE_CACHE_SECS:
                 res = None
-        except (OSError, ValueError):
-            res = None
+        else:
+            res = valid_result(cached)
     if res is None:
         try:
             res = from_lrclib(track) or {"_none": True, "_at": time.time()}
+        except TooBig:
+            return None, "lrclib's answer was too big, skipped"
         except Exception as e:  # network trouble: show it, don't cache it
             return None, f"couldn't reach lrclib ({e.__class__.__name__})"
-        try:
-            with open(cache, "w") as f:
-                json.dump(res, f)
-        except OSError:
-            pass
+        write_json_atomic(cache, res)
     if res.get("_none"):
         return None, "no lyrics found"
     if res.get("instrumental"):
         return Lyrics([], False, "lrclib", instrumental=True), ""
     raw = res.get("syncedLyrics") or res.get("plainLyrics") or ""
-    return Lyrics.parse(raw, "lrclib", track["length"]), ""
+    lyr = Lyrics.parse(raw, "lrclib", track["length"])
+    return lyr, "" if lyr else "no lyrics found"
+
+
+def prune_cache():
+    """Keeps the lrclib cache from growing forever: the oldest answers go
+    once there are more than MAX_CACHE_FILES."""
+    try:
+        with os.scandir(CACHE_DIR) as it:
+            files = [(e.stat().st_mtime, e.path) for e in it
+                     if e.is_file(follow_symlinks=False) and re.fullmatch(r"[0-9a-f]{20}\.json", e.name)]
+    except OSError:
+        return
+    if len(files) <= MAX_CACHE_FILES:
+        return
+    files.sort()
+    for _, path in files[:len(files) - MAX_CACHE_FILES]:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 # --- player ------------------------------------------------------------------
+
+def meta_text(v):
+    """One MPRIS text field as clean text; lists (artists) are joined."""
+    if isinstance(v, (list, tuple)):
+        v = ", ".join(x for x in v if isinstance(x, str))
+    if not isinstance(v, str):
+        return ""
+    return clean_text(v, MAX_META_CHARS).strip()
+
+
+def track_from_metadata(md, player):
+    """The track dict from an MPRIS metadata dict, whatever junk is in it."""
+    if not isinstance(md, dict):
+        md = {}
+    artist = meta_text(md.get("xesam:artist"))
+    title = meta_text(md.get("xesam:title"))
+    if not artist and " - " in title:  # browsers: "Artist - Title"
+        artist, title = (x.strip() for x in title.split(" - ", 1))
+    if artist.endswith(" - Topic"):
+        artist = artist[:-8].strip()
+    url = md.get("xesam:url")
+    return {
+        "title": title, "artist": artist,
+        "album": meta_text(md.get("xesam:album")),
+        "length": finite(md.get("mpris:length"), 0.0, 0.0, 24 * 3600 * 1e6) / 1e6,
+        "url": url[:4096] if isinstance(url, str) else "",
+        "player": clean_text(player or "", 100),
+    }
+
 
 class PlayerWatch:
     def __init__(self, prefer=None):
@@ -547,30 +789,17 @@ class PlayerWatch:
         try:
             md = p.props.metadata
             md = md.unpack() if md is not None else {}
-        except GLib.Error:
+        except (GLib.Error, TypeError, ValueError):
             md = {}
-        artist = md.get("xesam:artist") or ""
-        if isinstance(artist, list):
-            artist = ", ".join(artist)
-        title = md.get("xesam:title") or ""
-        if not artist and " - " in title:  # browsers: "Artist - Title"
-            artist, title = title.split(" - ", 1)
-        if artist.endswith(" - Topic"):
-            artist = artist[:-8]
-        track = {
-            "title": title.strip(), "artist": artist.strip(),
-            "album": (md.get("xesam:album") or "").strip(),
-            "length": (md.get("mpris:length") or 0) / 1e6,
-            "url": md.get("xesam:url") or "", "player": self.name,
-        }
+        track = track_from_metadata(md, self.name)
         self.track = track if (track["title"] or track["artist"]) else None
         try:
             self.playing = p.props.playback_status == Playerctl.PlaybackStatus.PLAYING
         except GLib.Error:
             self.playing = False
         try:
-            real = p.get_position() / 1e6
-        except GLib.Error:
+            real = finite(p.get_position(), 0.0, 0.0) / 1e6
+        except (GLib.Error, TypeError):
             return
         guess = self.position()
         # Snap on seeks/pauses; otherwise ease toward the reported value so
@@ -622,7 +851,20 @@ class Terminal:
 
     @staticmethod
     def write(s):
-        os.write(sys.stdout.fileno(), s.encode())
+        """Writes all of s: os.write may take only part of a big frame, and a
+        cut-off escape sequence would garble the screen. A closed terminal ends
+        the program."""
+        fd = sys.stdout.fileno()
+        data = memoryview(s.encode("utf-8", errors="replace"))
+        while data:
+            try:
+                n = os.write(fd, data)
+            except (BlockingIOError, InterruptedError):
+                select.select([], [fd], [], 0.1)
+                continue
+            except OSError:  # EIO / EPIPE: the terminal is gone
+                raise SystemExit
+            data = data[n:]
 
     @staticmethod
     def size():
@@ -734,6 +976,8 @@ class BigText:
                 self.has[ch] = ok
             if not ok:
                 return False
+        if len(self.has) > 20000:
+            self.has.clear()
         return bool(text.strip())
 
     def _glyph(self, ch):
@@ -870,7 +1114,7 @@ noise_reduction = 70
         if not CAVA_ROWS or not shutil.which("cava"):
             return False
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
+            os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
             cfg = os.path.join(CACHE_DIR, "cava.ini")
             with open(cfg, "w") as f:
                 f.write(self.CONFIG.format(bars=CAVA_BARS, fps=FPS))
@@ -976,26 +1220,27 @@ class App:
         self.blocks = []
 
     # offsets are remembered per track
-    def _load_offsets(self):
-        try:
-            with open(OFFSETS_FILE) as f:
-                return json.load(f)
-        except (OSError, ValueError):
+    @staticmethod
+    def _load_offsets():
+        data = read_json(OFFSETS_FILE)
+        if not isinstance(data, dict):
             return {}
+        out = {}
+        for k, v in data.items():
+            v = finite(v, 0.0, -MAX_SYNC_OFFSET, MAX_SYNC_OFFSET)
+            if isinstance(k, str) and re.fullmatch(r"[0-9a-f]{20}", k) and v:
+                out[k] = v
+        return out
 
     def _save_offsets(self):
-        try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            with open(OFFSETS_FILE, "w") as f:
-                json.dump(self.offsets, f)
-        except OSError:
-            pass
+        write_json_atomic(OFFSETS_FILE, self.offsets)
 
     def nudge(self, delta):
         if not self.watch.track:
             return
         key = track_key(self.watch.track)
-        self.offset = 0.0 if delta is None else round(self.offset + delta, 2)
+        self.offset = 0.0 if delta is None else round(
+            clamp(self.offset + delta, -MAX_SYNC_OFFSET, MAX_SYNC_OFFSET), 2)
         if self.offset:
             self.offsets[key] = self.offset
         else:
@@ -1019,7 +1264,7 @@ class App:
                 try:
                     lyr, msg = find_lyrics(track, refetch)
                 except Exception as e:
-                    lyr, msg = None, f"error: {e}"
+                    lyr, msg = None, clean_text(f"error: {e}", 200)
                 if gen != self.gen:
                     return
                 offline = msg.startswith("couldn't reach")
@@ -1626,6 +1871,7 @@ class App:
         # closing the terminal: exit cleanly so cava is stopped too
         for sig in (signal.SIGHUP, signal.SIGTERM):
             signal.signal(sig, lambda *a: sys.exit(0))
+        prune_cache()
         self.cava.start()
         try:
             self._loop()
@@ -1650,12 +1896,206 @@ class App:
                     self.on_key(k)
 
 
+def selftest():
+    """Offline checks of the hardening (no player, no network, no terminal).
+    Returns the number of failures."""
+    import http.server
+    import tempfile
+
+    fails = []
+    count = [0]
+
+    def check(name, ok):
+        count[0] += 1
+        print(("  ok    " if ok else "  FAIL  ") + name)
+        if not ok:
+            fails.append(name)
+
+    def safe(text):
+        return not any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in text)
+
+    def lines_safe(lyr):
+        return lyr is not None and all(safe(l.text) for l in lyr.lines)
+
+    evil = ("\x1b]52;c;cm0gLXJmIH4=\x07\x1b]0;pwned\x07\x1b[2J\x9b31m\x7f"
+            "\u202eevil\u2066\u200b\u2028\r\x00")
+
+    print("text cleaning")
+    out = clean_text("a" + evil + "b")
+    check("escape / OSC / CSI / C1 / bidi / zero-width all removed", safe(out) and out == "aevil b")
+    check("no leftovers from removed sequences", clean_text("x\x1b[1;31mred\x1b[0m\x1b]8;;http://e\x1b\\y") == "xredy")
+    check("ordinary text kept (accents, CJK, emoji)", clean_text("Café 夜に駆ける 🎵") == "Café 夜に駆ける 🎵")
+    check("length capped", len(clean_text("x" * 10000)) == MAX_LINE_CHARS)
+    check("non-strings don't crash", clean_text(None) == "" and clean_text(12) == "12")
+
+    print("lyrics parser")
+    lyr = Lyrics.parse("[00:01.00]hello " + evil + "\n[00:03.50]world", "t", 10)
+    check("synced lyrics with escapes parse, nothing unsafe left", lines_safe(lyr) and len(lyr.lines) == 2)
+    lyr = Lyrics.parse("[00:01.00]<00:01.00>one <00:01.50>two\x1b[31m <00:02.00>three", "t", 5)
+    check("word-timed lyrics parse, timing matches text",
+          lines_safe(lyr) and lyr.lines[0].text == "one two three"
+          and len(lyr.lines[0].char_times) == len(lyr.lines[0].text))
+    lyr = Lyrics.parse("plain line\n" + evil + "\nsecond", "t")
+    check("plain lyrics with escapes", lines_safe(lyr) and not lyr.synced)
+    try:
+        lyr = Lyrics.parse("[" + "9" * 5000 + ":00]x\n[00:" + "1" * 5000 + "]y\n[offset:" +
+                           "9" * 5000 + "]\n<" + "9" * 5000 + ":1>z", "t")
+        check("huge numbers in tags don't crash", True)
+    except Exception as e:
+        check(f"huge numbers in tags don't crash ({e.__class__.__name__})", False)
+    lyr = Lyrics.parse("[00:00.00]" + "x" * 100000, "t")
+    check("overlong line cut", lyr is not None and len(lyr.lines[0].text) <= MAX_LINE_CHARS)
+    lyr = Lyrics.parse("\n".join(f"[00:{i % 60:02d}.00]l{i}" for i in range(20000)), "t")
+    check("line count capped", lyr is not None and len(lyr.lines) <= MAX_LINES)
+    lyr = Lyrics.parse("[00:00.00]" + "[00:01.00]" * 5000 + "x", "t")
+    check("many stamps on one line capped", lyr is not None and len(lyr.lines) <= 64)
+    check("junk input returns None", all(Lyrics.parse(x, "t") is None for x in (None, 5, [], "", "\n\n")))
+    t0 = time.monotonic()
+    Lyrics.parse(("[00:01.00]" + "<00:01.00>a " * 300 + "\n") * 2000, "t", 100)
+    check("big word-timed file parses quickly", time.monotonic() - t0 < 5)
+
+    print("player metadata")
+    tr = track_from_metadata({"xesam:title": "Song\x1b]0;x\x07", "xesam:artist": ["A\x1b[2J", 5, "B"],
+                              "xesam:album": 7, "mpris:length": "nope", "xesam:url": None}, "spotify")
+    check("escapes stripped from title/artist", safe(tr["title"] + tr["artist"]) and tr["artist"] == "A, B")
+    check("wrong types become empty / 0", tr["album"] == "" and tr["length"] == 0.0 and tr["url"] == "")
+    tr = track_from_metadata({"xesam:title": "Artist - Title", "mpris:length": float("nan")}, None)
+    check("browser 'Artist - Title' split, NaN length", tr["artist"] == "Artist" and tr["title"] == "Title"
+          and tr["length"] == 0.0)
+    check("Spotify-style track (no file) goes to lrclib, not the disk",
+          file_path_of("https://open.spotify.com/track/x") is None and file_path_of("spotify:track:x") is None)
+    check("metadata junk doesn't crash", track_from_metadata(None, None)["title"] == ""
+          and track_from_metadata({"xesam:title": ["a", "b"]}, "x")["title"] == "a, b")
+    check("file:// URLs: remote hosts and relative paths refused",
+          file_path_of("file://evil.host/etc/passwd") is None and file_path_of("file:relative") is None
+          and file_path_of("file:///music/a%20b.flac") == "/music/a b.flac")
+
+    print("lrclib answers")
+    check("non-dict answers dropped", valid_result([1]) is None and valid_result("x") is None)
+    r = valid_result({"syncedLyrics": 5, "plainLyrics": ["x"], "duration": "200", "instrumental": "yes",
+                      "trackName": None})
+    check("wrong field types dropped", r["syncedLyrics"] is None and r["plainLyrics"] is None
+          and r["duration"] is None and r["instrumental"] is False)
+
+    with tempfile.TemporaryDirectory() as d:
+        print("files")
+        fifo = os.path.join(d, "song.lrc")
+        os.mkfifo(fifo)
+        t0 = time.monotonic()
+        check("a FIFO .lrc is refused without hanging",
+              from_sidecar(os.path.join(d, "song.flac")) is None and time.monotonic() - t0 < 1)
+        big = os.path.join(d, "big.lrc")
+        with open(big, "w") as f:
+            f.write("[00:01.00]x\n" * 200000)
+        check("big .lrc read is capped", len(read_capped(big)) <= MAX_LYRICS_BYTES)
+        check("directory refused", read_capped(d) is None)
+        bad = os.path.join(d, "bad.json")
+        ok = True
+        for junk in ("{", "\xff\xfe", "[" * 100000):
+            with open(bad, "w") as f:
+                f.write(junk)
+            try:
+                ok = ok and read_json(bad) is None
+            except Exception:
+                ok = False
+        check("broken / hostile JSON files read as None, no crash", ok)
+        global PALETTE_FILE, OFFSETS_FILE
+        saved = PALETTE_FILE, OFFSETS_FILE
+        try:
+            PALETTE_FILE = bad
+            with open(bad, "w") as f:
+                f.write('{"mode": ["x"], "colors": {"dark": {"primary": "#12345", "background": 4}}}')
+            pal = Palette()
+            with open(bad, "w") as f:
+                f.write('{"colors": {"dark": {"primary": "#ff0000"}}}')
+            pal2 = Palette()
+            check("broken palette falls back, good colours still apply",
+                  pal.primary == hex_rgb(Palette.FALLBACK["primary"]) and pal2.primary == (255, 0, 0))
+            OFFSETS_FILE = bad
+            with open(bad, "w") as f:
+                f.write('{"' + "a" * 20 + '": 1e308, "0123456789abcdef0123": 1.5, "x": "y", '
+                        '"fedcba9876543210fedc": true, "aaaaaaaaaaaaaaaaaaab": NaN}')
+            off = App._load_offsets()
+            check("stored sync offsets validated and clamped",
+                  off == {"a" * 20: MAX_SYNC_OFFSET, "0123456789abcdef0123": 1.5})
+            p = os.path.join(d, "sub", "x.json")
+            write_json_atomic(p, {"a": 1})
+            check("atomic JSON write", read_json(p) == {"a": 1}
+                  and not [n for n in os.listdir(os.path.dirname(p)) if n.endswith(".tmp")])
+        finally:
+            PALETTE_FILE, OFFSETS_FILE = saved
+
+    print("network (local test server only)")
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/big"):
+                body = b'"' + b"x" * (MAX_HTTP_BYTES + 10) + b'"'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/redir"):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/ok" % self.server.server_port)
+                self.end_headers()
+            else:
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % srv.server_port
+    try:
+        check("normal answer read", http_json(base + "/ok", retries=1) == {"ok": True})
+        try:
+            http_json(base + "/big", retries=1)
+            check("oversized answer refused", False)
+        except TooBig:
+            check("oversized answer refused", True)
+        try:
+            res = http_json(base + "/redir", retries=1)
+            check("redirect to plain http refused", res is None)
+        except (urllib.error.HTTPError, OSError):
+            check("redirect to plain http refused", True)
+    finally:
+        srv.shutdown()
+
+    print("terminal output")
+    r, w = os.pipe()
+    got = []
+    reader = threading.Thread(target=lambda: got.append(b"".join(iter(lambda: os.read(r, 65536), b""))))
+    reader.start()
+    saved_out = os.dup(1)
+    try:
+        os.dup2(w, 1)
+        Terminal.write("\x1b[0m" + "é" * 500000)
+    finally:
+        os.dup2(saved_out, 1)
+        os.close(saved_out)
+        os.close(w)
+    reader.join(5)
+    os.close(r)
+    check("big frames are written in full", got and len(got[0]) == len(("\x1b[0m" + "é" * 500000).encode()))
+
+    print(f"\n{count[0] - len(fails)}/{count[0]} passed" + (f", {len(fails)} FAILED" if fails else ""))
+    return len(fails)
+
+
 def main():
     args = sys.argv[1:]
     prefer = None
     if args and args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return
+    if args and args[0] == "--selftest":
+        sys.exit(1 if selftest() else 0)
     if len(args) >= 2 and args[0] in ("-p", "--player"):
         prefer = args[1]
     if not sys.stdin.isatty() or not sys.stdout.isatty():
