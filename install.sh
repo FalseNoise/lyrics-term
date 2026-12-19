@@ -98,6 +98,6 @@ command -v cava >/dev/null 2>&1 || warn "optional: install cava for the visualiz
 case ":$PATH:" in
     *":$BIN_DIR:"*) say "done! play some music and run:  lyrics" ;;
     *) warn "$BIN_DIR is not in your PATH. Add it (e.g. in ~/.bashrc):"
-       warn "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+       warn "  export PATH=\"$BIN_DIR:\$PATH\""
        say  "or run it directly:  $TARGET" ;;
 esac
