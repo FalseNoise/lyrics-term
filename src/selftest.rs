@@ -1,0 +1,498 @@
+//! `lyrics --selftest`: offline checks of the hardening and the drawing.
+//! No player, no internet and no terminal needed (lrclib is faked by a tiny
+//! local HTTP server). Returns the number of failures.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use zbus::zvariant::Value as DValue;
+
+use crate::app::{load_offsets, App, Source, MAX_SYNC_OFFSET};
+use crate::lrc::{Lyrics, MAX_LINES, MAX_LYRICS_BYTES};
+use crate::palette::{hex_rgb, Palette};
+use crate::player::{track_from_metadata, Track};
+use crate::sources::{
+    file_path_of, find_lyrics_at, from_sidecar, http_json, prune_cache, read_capped, read_json, track_key,
+    write_json_atomic, HttpError, LrcResult, MAX_HTTP_BYTES,
+};
+use crate::term::write_all_fd;
+use crate::text::{clean_text, MAX_LINE_CHARS};
+
+struct T {
+    count: usize,
+    fails: Vec<String>,
+}
+
+impl T {
+    fn check(&mut self, name: &str, ok: bool) {
+        self.count += 1;
+        println!("{}{name}", if ok { "  ok    " } else { "  FAIL  " });
+        if !ok {
+            self.fails.push(name.to_string());
+        }
+    }
+}
+
+/// Nothing a terminal could act on: no controls, no format/bidi characters.
+fn safe(s: &str) -> bool {
+    s.chars().all(|c| {
+        !(c.is_control()
+            || matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF | 0x2028 | 0x2029 | 0xAD))
+    })
+}
+
+fn lines_safe(l: &Option<Lyrics>) -> bool {
+    l.as_ref().is_some_and(|l| l.lines.iter().all(|x| safe(&x.text.iter().collect::<String>())))
+}
+
+fn no_panic<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Option<R> {
+    std::panic::catch_unwind(f).ok()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        let base = std::env::temp_dir();
+        for i in 0..1000u32 {
+            let p = base.join(format!("lyrics-selftest-{}-{i}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                return TempDir(p);
+            }
+        }
+        panic!("no temp dir");
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A tiny HTTP/1.1 server: `route(path) -> (status, extra headers, body)`.
+struct Server {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Server {
+    fn start(route: fn(&str, u16) -> (u16, Vec<(String, String)>, Vec<u8>)) -> Server {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                h.fetch_add(1, Ordering::SeqCst);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                if r.read_line(&mut first).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).map(|n| n == 0).unwrap_or(true) || l == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (code, hdrs, body) = route(&path, port);
+                let mut head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+                for (k, v) in hdrs {
+                    head += &format!("{k}: {v}\r\n");
+                }
+                head += "\r\n";
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+        Server { port, hits }
+    }
+
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+fn route(path: &str, port: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    if path.starts_with("/big") {
+        let mut b = vec![b'"'];
+        b.extend(std::iter::repeat_n(b'x', MAX_HTTP_BYTES + 10));
+        b.push(b'"');
+        (200, vec![], b)
+    } else if path.starts_with("/redir") {
+        (302, vec![("Location".into(), format!("http://127.0.0.1:{port}/ok"))], vec![])
+    } else if path.starts_with("/junk") {
+        (200, vec![], b"{not json".to_vec())
+    } else if path.starts_with("/api/get?") && path.contains("track_name=Known") {
+        let body = serde_json::json!({
+            "trackName": "Known", "artistName": "Band", "duration": 200,
+            "syncedLyrics": "[00:01.00]first \u{1b}]0;pwned\u{7}line\n[00:04.00]second line\n[00:08.00]third",
+            "plainLyrics": "first line\nsecond line\nthird",
+        });
+        (200, vec![], body.to_string().into_bytes())
+    } else if path.starts_with("/api/search?") {
+        (200, vec![], b"[]".to_vec())
+    } else if path.starts_with("/api/") {
+        (404, vec![], b"{}".to_vec())
+    } else {
+        (200, vec![], b"{\"ok\": true}".to_vec())
+    }
+}
+
+fn track(title: &str) -> Track {
+    Track { title: title.into(), artist: "Band".into(), album: String::new(), length: 200.0, url: String::new(), player: "test".into() }
+}
+
+pub fn run() -> usize {
+    // keep everything this test touches out of the real cache
+    let tmp = TempDir::new();
+    std::env::set_var("XDG_CACHE_HOME", tmp.0.join("cache"));
+    std::panic::set_hook(Box::new(|_| {})); // panics are counted as failures, not printed
+
+    let mut t = T { count: 0, fails: vec![] };
+    let evil = "\x1b]52;c;cm0gLXJmIH4=\x07\x1b]0;pwned\x07\x1b[2J\u{9b}31m\x7f\u{202e}evil\u{2066}\u{200b}\u{2028}\r\x00";
+
+    println!("text cleaning");
+    let out = clean_text(&format!("a{evil}b"), MAX_LINE_CHARS);
+    t.check("escape / OSC / CSI / C1 / bidi / zero-width all removed", safe(&out) && out == "aevil b");
+    t.check("no leftovers from removed sequences", clean_text("x\x1b[1;31mred\x1b[0m\x1b]8;;http://e\x1b\\y", 400) == "xredy");
+    t.check("ordinary text kept (accents, CJK, emoji)", clean_text("Café 夜に駆ける 🎵", 400) == "Café 夜に駆ける 🎵");
+    t.check("length capped", clean_text(&"x".repeat(10000), MAX_LINE_CHARS).chars().count() == MAX_LINE_CHARS);
+    t.check("an escape cut off at the end doesn't leak", safe(&clean_text("ok\x1b]0;never ends", 400)));
+
+    println!("lyrics parser");
+    let l = Lyrics::parse(&format!("[00:01.00]hello {evil}\n[00:03.50]world"), "t", Some(10.0));
+    t.check("synced lyrics with escapes parse, nothing unsafe left", lines_safe(&l) && l.as_ref().unwrap().lines.len() == 2);
+    let l = Lyrics::parse("[00:01.00]<00:01.00>one <00:01.50>two\x1b[31m <00:02.00>three", "t", Some(5.0));
+    t.check(
+        "word-timed lyrics parse, timing matches text",
+        lines_safe(&l) && {
+            let ln = &l.as_ref().unwrap().lines[0];
+            ln.text.iter().collect::<String>() == "one two three" && ln.char_times.len() == ln.text.len()
+        },
+    );
+    let l = Lyrics::parse(&format!("plain line\n{evil}\nsecond"), "t", None);
+    t.check("plain lyrics with escapes", lines_safe(&l) && !l.as_ref().unwrap().synced);
+    let n = "9".repeat(5000);
+    let huge = format!("[{n}:00]x\n[00:{}]y\n[offset:{n}]\n<{n}:1>z", "1".repeat(5000));
+    t.check("huge numbers in tags don't crash", no_panic(|| Lyrics::parse(&huge, "t", None)).is_some());
+    let l = no_panic(|| Lyrics::parse(&format!("[00:00.00]{}", "x".repeat(100000)), "t", None)).flatten();
+    t.check("overlong line cut", l.is_some_and(|l| l.lines[0].text.len() <= MAX_LINE_CHARS));
+    let many: String = (0..20000).map(|i| format!("[00:{:02}.00]l{i}\n", i % 60)).collect();
+    let l = no_panic(|| Lyrics::parse(&many, "t", None)).flatten();
+    t.check("line count capped", l.is_some_and(|l| l.lines.len() <= MAX_LINES));
+    let l = no_panic(|| Lyrics::parse(&format!("[00:00.00]{}x", "[00:01.00]".repeat(5000)), "t", None)).flatten();
+    t.check("many stamps on one line capped", l.is_some_and(|l| l.lines.len() <= 64));
+    t.check("junk input returns None", ["", "\n\n", "   \n \t"].iter().all(|x| Lyrics::parse(x, "t", None).is_none()));
+    let odd = ["[", "[:]", "[00:]", "[00:00", "<", "[00:01.00]<", "[00:01.00]<00:0", "[offset:-]", "[-1:-1]x", "\u{feff}[00:01]x"];
+    t.check("broken tags don't crash", odd.iter().all(|x| no_panic(|| Lyrics::parse(x, "t", Some(3.0))).is_some()));
+    let t0 = Instant::now();
+    let big = format!("[00:01.00]{}\n", "<00:01.00>a ".repeat(300)).repeat(2000);
+    let _ = Lyrics::parse(&big, "t", Some(100.0));
+    t.check("big word-timed file parses quickly", t0.elapsed() < Duration::from_secs(2));
+
+    println!("player metadata");
+    let mut md: HashMap<String, DValue> = HashMap::new();
+    md.insert("xesam:title".into(), DValue::from("Song\x1b]0;x\x07"));
+    md.insert("xesam:artist".into(), DValue::from(vec!["A\x1b[2J", "B"]));
+    md.insert("xesam:album".into(), DValue::from(7i32));
+    md.insert("mpris:length".into(), DValue::from("nope"));
+    md.insert("xesam:url".into(), DValue::from(5u8));
+    let tr = track_from_metadata(&md, "spotify");
+    t.check("escapes stripped from title/artist", safe(&(tr.title.clone() + &tr.artist)) && tr.artist == "A, B");
+    t.check("wrong types become empty / 0", tr.album.is_empty() && tr.length == 0.0 && tr.url.is_empty());
+    let mut md: HashMap<String, DValue> = HashMap::new();
+    md.insert("xesam:title".into(), DValue::from("Artist - Title"));
+    md.insert("mpris:length".into(), DValue::from(f64::NAN));
+    let tr = track_from_metadata(&md, "");
+    t.check("browser 'Artist - Title' split, NaN length", tr.artist == "Artist" && tr.title == "Title" && tr.length == 0.0);
+    let mut md: HashMap<String, DValue> = HashMap::new();
+    md.insert("xesam:title".into(), DValue::from(DValue::from("wrapped")));
+    md.insert("mpris:length".into(), DValue::from(-5i64));
+    let tr = track_from_metadata(&md, "x");
+    t.check("variant-wrapped values read, negative length is 0", tr.title == "wrapped" && tr.length == 0.0);
+    t.check("empty metadata doesn't crash", track_from_metadata(&HashMap::new(), "").title.is_empty());
+    t.check(
+        "Spotify-style track (no file) goes to lrclib, not the disk",
+        file_path_of("https://open.spotify.com/track/x").is_none() && file_path_of("spotify:track:x").is_none(),
+    );
+    t.check(
+        "file:// URLs: remote hosts and relative paths refused",
+        file_path_of("file://evil.host/etc/passwd").is_none()
+            && file_path_of("file:relative").is_none()
+            && file_path_of("file:///music/a%20b.flac") == Some(PathBuf::from("/music/a b.flac")),
+    );
+    t.check("broken %-escapes in file:// URLs don't crash", no_panic(|| file_path_of("file:///a%zz%e2%82")).is_some());
+
+    println!("lrclib answers");
+    t.check("non-object answers dropped", LrcResult::from_json(&serde_json::json!([1])).is_none()
+        && LrcResult::from_json(&serde_json::json!("x")).is_none());
+    let r = LrcResult::from_json(&serde_json::json!({
+        "syncedLyrics": 5, "plainLyrics": ["x"], "duration": "200", "instrumental": "yes", "trackName": null}));
+    t.check(
+        "wrong field types dropped",
+        r.is_some_and(|r| r.synced.is_none() && r.plain.is_none() && r.duration.is_none() && !r.instrumental),
+    );
+
+    println!("files");
+    let d = &tmp.0;
+    let fifo = d.join("song.lrc");
+    let cpath = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+    let t0 = Instant::now();
+    t.check("a FIFO .lrc is refused without hanging", from_sidecar(&d.join("song.flac")).is_none() && t0.elapsed() < Duration::from_secs(1));
+    let bigf = d.join("big.lrc");
+    std::fs::write(&bigf, "[00:01.00]x\n".repeat(200000)).unwrap();
+    t.check("big .lrc read is capped", read_capped(&bigf).is_some_and(|s| s.len() <= MAX_LYRICS_BYTES));
+    t.check("directory refused", read_capped(d).is_none());
+    let bad = d.join("bad.json");
+    let mut ok = true;
+    for junk in [&b"{"[..], &b"\xff\xfe"[..], "[".repeat(100000).as_bytes()] {
+        std::fs::write(&bad, junk).unwrap();
+        ok &= no_panic(|| read_json(&bad)).is_some_and(|v| v.is_none());
+    }
+    t.check("broken / hostile JSON files read as None, no crash", ok);
+    std::fs::write(&bad, r##"{"mode": ["x"], "colors": {"dark": {"primary": "#12345", "background": 4}}}"##).unwrap();
+    let pal = Palette::load(bad.clone());
+    std::fs::write(&bad, r##"{"colors": {"dark": {"primary": "#ff0000"}}}"##).unwrap();
+    let pal2 = Palette::load(bad.clone());
+    let fallback = Palette::load(d.join("missing.json"));
+    t.check(
+        "broken palette falls back, good colours still apply",
+        pal.primary == fallback.primary && pal2.primary == (255.0, 0.0, 0.0) && hex_rgb("#12345").is_none(),
+    );
+    std::fs::write(
+        &bad,
+        format!(
+            r#"{{"{}": 1e308, "0123456789abcdef0123": 1.5, "x": "y", "fedcba9876543210fedc": true, "aaaaaaaaaaaaaaaaaaab": "NaN"}}"#,
+            "a".repeat(20)
+        ),
+    )
+    .unwrap();
+    let off = load_offsets(&bad);
+    let want: HashMap<String, f64> = [("a".repeat(20), MAX_SYNC_OFFSET), ("0123456789abcdef0123".into(), 1.5)].into();
+    t.check("stored sync offsets validated and clamped", off == want);
+    let p = d.join("sub").join("x.json");
+    write_json_atomic(&p, &serde_json::json!({"a": 1}));
+    let leftovers = std::fs::read_dir(d.join("sub")).map(|r| r.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))).unwrap_or(true);
+    t.check("atomic JSON write", read_json(&p) == Some(serde_json::json!({"a": 1})) && !leftovers);
+    let cache = d.join("prune");
+    std::fs::create_dir(&cache).unwrap();
+    for i in 0..12 {
+        std::fs::write(cache.join(format!("{:020x}.json", i)), "{}").unwrap();
+    }
+    std::fs::write(cache.join("offsets.json"), "{}").unwrap();
+    prune_cache(&cache, 5);
+    let left: Vec<String> = std::fs::read_dir(&cache).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    t.check("cache pruned to its cap, other files left alone", left.len() == 6 && left.contains(&"offsets.json".to_string()));
+
+    println!("network (local test server only)");
+    let srv = Server::start(route);
+    let base = srv.base();
+    t.check("normal answer read", matches!(http_json(&format!("{base}/ok"), 1), Ok(Some(v)) if v == serde_json::json!({"ok": true})));
+    t.check("oversized answer refused", matches!(http_json(&format!("{base}/big"), 1), Err(HttpError::TooBig)));
+    t.check("redirect to plain http refused", matches!(http_json(&format!("{base}/redir"), 1), Err(HttpError::Redirect)));
+    t.check("broken JSON answer is an error, not a crash", matches!(http_json(&format!("{base}/junk"), 1), Err(HttpError::BadJson)));
+    t.check("404 is 'not found'", matches!(http_json(&format!("{base}/api/nope"), 1), Ok(None)));
+    let api = format!("{base}/api");
+    let cache = d.join("lrc-cache");
+    let (l, msg) = find_lyrics_at(&track("Known"), false, &cache, &api);
+    t.check("lrclib lyrics found and cleaned", lines_safe(&l) && msg.is_empty() && l.as_ref().unwrap().lines.len() == 3);
+    let hits = srv.hits.load(Ordering::SeqCst);
+    let (l2, _) = find_lyrics_at(&track("Known"), false, &cache, &api);
+    t.check("second lookup comes from the cache", l2.is_some() && srv.hits.load(Ordering::SeqCst) == hits);
+    let (l3, msg3) = find_lyrics_at(&track("Unknown"), false, &cache, &api);
+    let hits = srv.hits.load(Ordering::SeqCst);
+    let (_, msg4) = find_lyrics_at(&track("Unknown"), false, &cache, &api);
+    t.check(
+        "'not found' is remembered, not asked again",
+        l3.is_none() && msg3 == "no lyrics found" && msg4 == msg3 && srv.hits.load(Ordering::SeqCst) == hits,
+    );
+    let (_, msg5) = find_lyrics_at(&track("Known"), false, &d.join("c2"), "http://127.0.0.1:1/api");
+    t.check("offline gives a message, no crash", msg5.starts_with("couldn't reach lrclib"));
+    t.check("track keys are stable", track_key(&track("Known")) == track_key(&track("Known")) && track_key(&track("Known")).len() == 20);
+
+    println!("terminal output");
+    let mut fds = [0; 2];
+    unsafe { libc::pipe(fds.as_mut_ptr()) };
+    let rfd = fds[0];
+    let reader = std::thread::spawn(move || {
+        let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(rfd) };
+        let mut v = Vec::new();
+        let _ = f.read_to_end(&mut v);
+        v.len()
+    });
+    let frame = format!("\x1b[0m{}", "é".repeat(500000));
+    let mut data = frame.as_bytes();
+    let wrote = write_all_fd(fds[1], &mut data).is_ok();
+    unsafe { libc::close(fds[1]) };
+    t.check("big frames are written in full", wrote && reader.join().ok() == Some(frame.len()));
+
+    println!("drawing (offscreen)");
+    render_checks(&mut t, d);
+
+    let _ = std::panic::take_hook();
+    println!(
+        "\n{}/{} passed{}",
+        t.count - t.fails.len(),
+        t.count,
+        if t.fails.is_empty() { String::new() } else { format!(", {} FAILED", t.fails.len()) }
+    );
+    t.fails.len()
+}
+
+/// Draws whole frames without a terminal: many sizes and moments, every
+/// screen state, both lyric modes. Checks nothing panics and the output only
+/// holds the escapes we write ourselves.
+fn render_checks(t: &mut T, d: &Path) {
+    let synced = "[00:01.00]Hello there, this is the first line\n[00:04.00]<00:04.00>word <00:04.40>timed <00:05.00>line\n\
+                  [00:07.00]夜に駆ける 🎵 wide characters\n[00:10.00]\n[00:12.00]a very long line that has to wrap across \
+                  several rows on a narrow terminal because it just keeps going and going\n[00:20.00]last";
+    let plain = "just words\nno timing at all\n\nanother verse";
+    let mut all_ok = true;
+    let mut escapes_ok = true;
+    let mut frames = 0;
+    let mut slow = Duration::ZERO;
+    for (lyr, playing) in [(Some(synced), true), (Some(plain), false), (None, true)] {
+        for &(cols, rows) in &[(80usize, 24usize), (200, 60), (20, 6), (12, 3), (1, 1), (0, 0), (300, 10)] {
+            for &big in &[true, false] {
+                let r = no_panic(|| {
+                    let tr = Track { title: "Song".into(), artist: "Band".into(), length: 30.0, ..Default::default() };
+                    let mut app = App::new(Source::Fixed { track: Some(tr), playing, pos: 0.0 });
+                    app.no_fetch = true;
+                    app.fake_size = Some((cols, rows));
+                    app.fake_cell = Some((9.0, 20.0));
+                    app.fake_now = Some(1000.0);
+                    app.big_on = app.big_on && big;
+                    app.update();
+                    app.loading = false;
+                    app.set_lyrics(lyr.and_then(|s| Lyrics::parse(s, "t", Some(30.0))));
+                    let mut outs = vec![];
+                    let mut worst = Duration::ZERO;
+                    for step in 0..120 {
+                        let ts = step as f64 * 0.25 - 1.0;
+                        if let Source::Fixed { pos, .. } = &mut app.source {
+                            *pos = ts;
+                        }
+                        app.fake_now = Some(1000.0 + step as f64 * 0.25);
+                        if step == 60 {
+                            app.on_key("h");
+                        }
+                        if step == 80 {
+                            app.on_key("p");
+                        }
+                        let t0 = Instant::now();
+                        outs.push(app.frame(0.025));
+                        worst = worst.max(t0.elapsed());
+                    }
+                    (outs, worst)
+                });
+                match r {
+                    Some((outs, worst)) => {
+                        frames += outs.len();
+                        slow = slow.max(worst);
+                        escapes_ok &= outs.iter().all(|o| only_our_escapes(o));
+                    }
+                    None => all_ok = false,
+                }
+            }
+        }
+    }
+    t.check(&format!("{frames} frames drawn across sizes and states, no crash"), all_ok);
+    // the lyrics really are on screen: small lines as text, the sung line big
+    let seen = no_panic(|| {
+        let tr = Track { title: "Song".into(), artist: "Band".into(), length: 30.0, ..Default::default() };
+        let mut out = HashMap::new();
+        for big in [false, true] {
+            let mut app = App::new(Source::Fixed { track: Some(tr.clone()), playing: true, pos: 2.0 });
+            app.no_fetch = true;
+            app.fake_size = Some((100, 30));
+            app.fake_cell = Some((9.0, 20.0));
+            app.fake_now = Some(1000.0);
+            app.big_on = app.big_on && big;
+            app.update();
+            app.loading = false;
+            app.set_lyrics(Lyrics::parse(synced, "t", Some(30.0)));
+            let mut text = String::new();
+            for k in 0..20 {
+                app.fake_now = Some(1000.0 + k as f64 * 0.1);
+                text = strip_escapes(&app.frame(0.1));
+            }
+            app.last_rows = None;
+            text = strip_escapes(&app.frame(0.1)) + &text;
+            out.insert(big, text);
+        }
+        out
+    });
+    if std::env::var_os("LYRICS_DEBUG_DRAW").is_some() {
+        if let Some(m) = &seen {
+            eprintln!("--- small ---\n{}\n--- big ---\n{}", m[&false], m[&true]);
+        }
+    }
+    let ok = seen.as_ref().is_some_and(|m| {
+        let small = &m[&false];
+        let big = &m[&true];
+        small.contains("first line") && small.contains("timed") && small.contains("Song")
+            && big.chars().any(|c| ('\u{1CD00}'..='\u{1CDE5}').contains(&c) || ('\u{2580}'..='\u{259F}').contains(&c))
+            && big.contains("timed")
+    });
+    t.check("lyrics, title and the big sung line are really drawn", ok);
+    t.check("frames hold only our own colour / cursor escapes", escapes_ok);
+    t.check(&format!("slowest frame {:.1} ms (under 25 ms)", slow.as_secs_f64() * 1000.0), slow < Duration::from_millis(25));
+    let _ = d;
+}
+
+/// True if every escape in `s` is CSI with digits/semicolons ending in a
+/// letter, and nothing else is a control character (but newline).
+fn only_our_escapes(s: &str) -> bool {
+    let c: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\x1b' {
+            if c.get(i + 1) != Some(&'[') {
+                return false;
+            }
+            let mut j = i + 2;
+            while j < c.len() && (c[j].is_ascii_digit() || c[j] == ';' || c[j] == '?') {
+                j += 1;
+            }
+            if j >= c.len() || !c[j].is_ascii_alphabetic() {
+                return false;
+            }
+            i = j + 1;
+            continue;
+        }
+        if ch != '\n' && !safe(&ch.to_string()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn strip_escapes(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            for d in it.by_ref() {
+                if d.is_ascii_alphabetic() && d != '[' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

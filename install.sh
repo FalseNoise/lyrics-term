@@ -3,14 +3,17 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/FalseNoise/lyrics-term/main/install.sh | bash
 #
-# Installs what lyrics needs with your package manager (asks for sudo once),
-# then puts the `lyrics` command in ~/.local/bin. Run it again to update.
+# Puts the `lyrics` command in ~/.local/bin: a ready-made binary on x86_64,
+# otherwise it's built from source with cargo. No sudo, no packages needed.
+# Run it again to update.
 #
 #   bash install.sh --uninstall    remove it again (your cache too)
-#   LYRICS_NO_DEPS=1 bash install.sh   skip the package step
+#   LYRICS_BUILD=1 bash install.sh build from source even on x86_64
 set -euo pipefail
 
-REPO_RAW="https://raw.githubusercontent.com/FalseNoise/lyrics-term/main"
+REPO="FalseNoise/lyrics-term"
+BIN_URL="https://github.com/$REPO/releases/latest/download/lyrics-x86_64-linux"
+SRC_URL="https://github.com/$REPO/archive/refs/heads/main.tar.gz"
 BIN_DIR="${LYRICS_BIN_DIR:-$HOME/.local/bin}"
 TARGET="$BIN_DIR/lyrics"
 
@@ -21,93 +24,77 @@ die()  { printf '\033[31m==>\033[0m %s\n' "$*" >&2; exit 1; }
 if [ "${1:-}" = "--uninstall" ]; then
     rm -f "$TARGET"
     rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/lyrics-term"
-    say "lyrics removed (system packages were left installed)"
+    say "lyrics removed"
     exit 0
 fi
 
 [ "$(uname -s)" = "Linux" ] || die "lyrics needs Linux (it follows players over MPRIS / D-Bus)"
-[ "$(id -u)" -ne 0 ] || die "run this as your normal user, not root (it asks for sudo itself)"
-
-SUDO=""
-if [ "${LYRICS_NO_DEPS:-}" != "1" ]; then
-    command -v sudo >/dev/null 2>&1 && SUDO="sudo"
-fi
-
-# pkg_install <required packages...> -- <optional packages...>
-# Required ones go in one go; optional ones one at a time so a missing
-# package on some distro release doesn't stop the rest.
-pkg_install() {
-    local req=() opt=() seen_sep=0 p
-    for p in "$@"; do
-        if [ "$p" = "--" ]; then seen_sep=1; continue; fi
-        if [ $seen_sep = 0 ]; then req+=("$p"); else opt+=("$p"); fi
-    done
-    say "installing: ${req[*]}"
-    "${INSTALL[@]}" "${req[@]}" || die "could not install the required packages above"
-    for p in "${opt[@]}"; do
-        "${INSTALL[@]}" "$p" >/dev/null 2>&1 && say "optional: $p ok" || warn "optional: $p not available, skipped"
-    done
-}
-
-install_deps() {
-    if [ "${LYRICS_NO_DEPS:-}" = "1" ]; then say "skipping packages (LYRICS_NO_DEPS=1)"; return; fi
-    if command -v pacman >/dev/null 2>&1; then
-        INSTALL=($SUDO pacman -S --needed --noconfirm)
-        pkg_install python python-gobject playerctl -- python-numpy python-pillow cava ffmpeg fontconfig inter-font
-    elif command -v apt-get >/dev/null 2>&1; then
-        $SUDO apt-get update -qq || true
-        INSTALL=($SUDO apt-get install -y -qq)
-        pkg_install python3 python3-gi gir1.2-playerctl-2.0 playerctl -- python3-numpy python3-pil cava ffmpeg fontconfig fonts-inter
-    elif command -v dnf >/dev/null 2>&1; then
-        INSTALL=($SUDO dnf install -y -q)
-        pkg_install python3 python3-gobject playerctl -- python3-numpy python3-pillow cava ffmpeg-free fontconfig rsms-inter-fonts
-    elif command -v zypper >/dev/null 2>&1; then
-        INSTALL=($SUDO zypper --non-interactive install)
-        pkg_install python3 python3-gobject playerctl typelib-1_0-Playerctl-2_0 -- python3-numpy python3-Pillow cava ffmpeg fontconfig google-inter-fonts
-    else
-        warn "unknown package manager. Install these yourself, then run this again with LYRICS_NO_DEPS=1:"
-        warn "  python3, PyGObject, playerctl (with its GObject typelib)"
-        warn "  optional: numpy + pillow (big lyrics), cava (visualizer), ffmpeg (embedded lyrics), Inter font"
-        exit 1
-    fi
-}
-
-install_deps
+[ "$(id -u)" -ne 0 ] || die "run this as your normal user, not root"
+command -v curl >/dev/null 2>&1 || die "curl is needed"
 
 mkdir -p "$BIN_DIR"
+work="$(mktemp -d)"
+tmp="$(mktemp "$BIN_DIR/.lyrics.XXXXXX")"
+trap 'rm -rf "$work"; rm -f "$tmp"' EXIT
+
 here=""
 src="${BASH_SOURCE[0]:-}"
 if [ -n "$src" ] && [ -f "$src" ]; then             # empty when piped from curl
     here="$(cd "$(dirname "$src")" && pwd)"
+    [ -f "$here/Cargo.toml" ] || here=""
 fi
-tmp="$(mktemp "$BIN_DIR/.lyrics.XXXXXX")"
-trap 'rm -f "$tmp"' EXIT
-if [ -n "$here" ] && [ -f "$here/lyrics" ] && [ "${LYRICS_FROM_WEB:-}" != "1" ]; then
-    cp "$here/lyrics" "$tmp"                      # running from a clone
-else
-    say "downloading lyrics"
-    curl -fsSL "$REPO_RAW/lyrics" -o "$tmp" || die "download failed"
-fi
-head -1 "$tmp" | grep -q python3 || die "downloaded file doesn't look right, not installing"
-chmod 755 "$tmp"
-mv -f "$tmp" "$TARGET"
-trap - EXIT
 
-# Check it can actually run.
-if python3 -c 'import gi; gi.require_version("Playerctl", "2.0"); from gi.repository import Playerctl' 2>/dev/null; then
-    say "playerctl bindings ok"
+download_binary() {
+    [ "$(uname -m)" = "x86_64" ] || return 1
+    say "downloading lyrics"
+    curl -fsSL "$BIN_URL" -o "$work/lyrics" || return 1
+    curl -fsSL "$BIN_URL.sha256" -o "$work/lyrics.sha256" || return 1
+    local want got
+    want="$(cut -d' ' -f1 < "$work/lyrics.sha256")"
+    got="$(sha256sum "$work/lyrics" | cut -d' ' -f1)"
+    if [ -z "$want" ] || [ "$want" != "$got" ]; then
+        warn "download didn't match its checksum"
+        return 1
+    fi
+    cp "$work/lyrics" "$tmp"
+}
+
+build_from_source() {
+    if ! command -v cargo >/dev/null 2>&1; then
+        warn "building needs Rust. Install it from https://rustup.rs (or your package manager), then run this again."
+        return 1
+    fi
+    local dir="$here"
+    if [ -z "$dir" ]; then
+        say "downloading the source"
+        curl -fsSL "$SRC_URL" | tar -xz -C "$work" || return 1
+        dir="$(find "$work" -mindepth 1 -maxdepth 1 -type d | head -1)"
+    fi
+    say "building (takes a minute or two the first time)"
+    (cd "$dir" && cargo build --release --locked) || return 1
+    cp "$dir/target/release/lyrics" "$tmp"
+}
+
+if [ -n "$here" ] && command -v cargo >/dev/null 2>&1; then
+    build_from_source || die "build failed"            # running from a clone
+elif [ "${LYRICS_BUILD:-}" = "1" ]; then
+    build_from_source || die "build failed"
 else
-    warn "python can't load Playerctl yet; lyrics won't start until PyGObject + playerctl are installed"
+    download_binary || build_from_source || die "couldn't download or build lyrics"
 fi
-if python3 "$TARGET" --selftest >/dev/null 2>&1; then
+
+chmod 755 "$tmp"
+"$tmp" --version >/dev/null 2>&1 || die "the new lyrics doesn't run on this machine, not installing"
+if "$tmp" --selftest >/dev/null 2>&1; then
     say "selftest passed"
 else
-    warn "selftest failed; run  lyrics --selftest  to see which check"
+    warn "selftest failed; after installing, run  lyrics --selftest  to see which check"
 fi
-python3 -c 'import numpy, PIL' 2>/dev/null || warn "no numpy/pillow: works, but without the big bouncy line"
-command -v cava >/dev/null 2>&1 || warn "no cava: works, but without the visualizer"
+mv -f "$tmp" "$TARGET"                                 # atomic swap
+say "installed $("$TARGET" --version) to $TARGET"
 
-say "installed to $TARGET"
+command -v cava >/dev/null 2>&1 || warn "optional: install cava for the visualizer strip"
+
 case ":$PATH:" in
     *":$BIN_DIR:"*) say "done! play some music and run:  lyrics" ;;
     *) warn "$BIN_DIR is not in your PATH. Add it (e.g. in ~/.bashrc):"

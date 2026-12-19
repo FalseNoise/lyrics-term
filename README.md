@@ -1,6 +1,6 @@
 # lyrics-term
 
-Synced lyrics for whatever you're playing, right in your terminal.
+Synced lyrics for whatever you're playing, right in your terminal. One small Rust program, nothing else to install.
 
 - Follows the active player on Linux (Spotify, browsers, Audacious, mpv, anything that speaks MPRIS)
 - Lyrics come from a `.lrc` file next to the song, lyrics in the file's tags, or [lrclib.net](https://lrclib.net) (cached)
@@ -16,7 +16,7 @@ Copy this into a terminal:
 curl -fsSL https://raw.githubusercontent.com/FalseNoise/lyrics-term/main/install.sh | bash
 ```
 
-It asks for your password once to install the few packages it needs (Arch, Debian/Ubuntu, Fedora and openSUSE are handled), then puts the `lyrics` command in `~/.local/bin`. Run the same line again to update.
+It puts the `lyrics` command in `~/.local/bin`. No password and no packages needed: on x86_64 it downloads a ready-made binary (checksum-checked), on other machines it builds from source if you have [Rust](https://rustup.rs). Run the same line again to update.
 
 Then play a song and run:
 
@@ -38,13 +38,14 @@ lyrics
 | `p` | big bouncy lyrics on / off |
 | `c` | visualizer on / off |
 
-Pick a player when several are open: `lyrics -p spotify` (names as in `playerctl -l`, a prefix is enough).
+Pick a player when several are open: `lyrics -p spotify` (the player's MPRIS name, as in `playerctl -l`; a prefix is enough).
 
 ## Notes
 
 - The big line is drawn with Unicode 16 "octant" block characters. [foot](https://codeberg.org/dnkl/foot) draws them perfectly. If your terminal shows boxes or gaps instead, press `p` to switch to normal text.
-- What's needed: Python 3, PyGObject and playerctl. Optional: numpy + pillow (big lyrics), cava (visualizer), ffmpeg (lyrics stored in the file's tags), the Inter font (the big line's font).
-- Other distros: install the packages above yourself, then run the installer with `LYRICS_NO_DEPS=1`.
+- Optional: [cava](https://github.com/karlstav/cava) for the visualizer. Everything else is built in, including the big line's font (Inter Bold, SIL Open Font License, see `assets/Inter-LICENSE.txt`).
+- Build it yourself: `cargo build --release --locked`, or `bash install.sh` from a clone.
+- Version 2 is a Rust rewrite of the original Python script: same keys, same cache (`~/.cache/lyrics-term`), about a tenth of the memory and CPU.
 
 ## Safety
 
@@ -54,7 +55,7 @@ Lyrics on lrclib are user-submitted and any app can set its own track title, so 
 - Downloads, lyric files and lines are size-capped, and only `https` is followed
 - A broken cache, palette or player can't crash it, and cache files are written atomically
 
-Check it on your machine with `lyrics --selftest` (offline, about a second).
+Check it on your machine with `lyrics --selftest`: 48 offline checks, about a second, no player or internet needed.
 
 ## Uninstall
 
